@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>transE Extension Test Page</title>
+<style>
+  body { font: 15px/1.7 "Segoe UI", "Microsoft YaHei UI", sans-serif; max-width: 760px; margin: 32px auto; padding: 0 16px; color: #222; }
+  h1 { font-size: 22px; } h2 { font-size: 17px; margin-top: 28px; }
+  .panel { border: 1px solid #ddd; border-radius: 8px; padding: 12px 16px; margin: 10px 0; }
+  .panel label { display: inline-block; min-width: 180px; }
+  code, pre { background: #f5f5f5; border-radius: 4px; }
+  pre { padding: 10px; overflow: auto; }
+  button { padding: 6px 12px; cursor: pointer; }
+  .zh { color: #555; }
+</style>
+</head>
+<body>
+<h1>transE Browser Extension — Test Page</h1>
+<p>使用说明：加载扩展后，在本页点扩展图标 →「翻译本页」，或按 Alt+T。观察下面各区块的行为是否符合预期。</p>
+
+<h2>1. Free paragraph (with inline link &amp; bold)</h2>
+<p>The ancient gate will only open at midnight. Nobody has returned from the
+<a href="https://example.com/northern-pass">northern pass</a> in years, and the
+<strong>old warden</strong> refuses to speak about what he saw there.</p>
+<p>Your companion is wounded and cannot continue. You must decide whether to
+press on alone or make camp until dawn.</p>
+
+<h2>2. Game settings UI (glossary should hit, 0ms)</h2>
+<div class="panel">
+  <div><label>Master Volume</label><input type="range" min="0" max="100" value="70"></div>
+  <div><label>Texture Quality</label><button>High</button> <button>Ultra</button></div>
+  <div><label>Anti-Aliasing</label><button>Off</button> <button>TAA</button></div>
+  <div><label>Save and Exit</label></div>
+  <div><label>Language</label></div>
+</div>
+
+<h2>3. Chinese paragraph (should be skipped)</h2>
+<p class="zh">这段中文不应该被翻译，也不应该出现对照译文。古城门午夜才能开，多年来没有人从北方山口回来。</p>
+
+<h2>4. Code block (should be skipped)</h2>
+<pre><code>def open_gate(time):
+    if time == "midnight":
+        return True
+    return False</code></pre>
+<p>Inline code like <code>renderer.set_quality(4)</code> stays untouched, and identifiers such as master_volume_level are not translated.</p>
+
+<h2>5. Japanese sentence (multilingual engine)</h2>
+<p>設定を確認してください。この門は真夜中にしか開かない。</p>
+
+<h2>6. Orphan text in non-leaf container</h2>
+<div>Orphan text directly under a div that also contains block children:
+  <p>This inner paragraph is a separate translation unit.</p>
+</div>
+
+<h2>7. Dynamic content (MutationObserver)</h2>
+<button id="addBtn">Add dynamic paragraph</button>
+<div id="dyn"></div>
+
+<h2>8. Long paragraph (chunking &gt; 1800 chars)</h2>
+<button id="longBtn">Insert long article</button>
+<div id="long"></div>
+
+<h2>9. Editable area (should be skipped)</h2>
+<div contenteditable="true" class="panel">This editable text must never be replaced or annotated by the extension.</div>
+
+<h2>10. Selection translation</h2>
+<p>Select any English sentence with the mouse, then click the small red 译 button that appears near the selection.</p>
+
+<script>
+document.getElementById("addBtn").addEventListener("click", () => {
+  const p = document.createElement("p");
+  p.textContent = "A new quest has been added to your journal: escort the merchant caravan through the eastern canyon before nightfall. (" + new Date().toLocaleTimeString() + ")";
+  document.getElementById("dyn").appendChild(p);
+});
+document.getElementById("longBtn").addEventListener("click", () => {
+  const base = "The caravan moved slowly along the ridge road, wheels creaking against the frozen gravel. ";
+  const p = document.createElement("p");
+  p.textContent = base.repeat(30); // ~2500 chars, forces chunking
+  document.getElementById("long").appendChild(p);
+});
+</script>
+</body>
+</html>

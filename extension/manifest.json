@@ -1,0 +1,40 @@
+{
+  "manifest_version": 3,
+  "name": "transE · 网页本地翻译",
+  "version": "0.1.0",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAzhpqtW+kP6/PaS01vaFAb0p0fbbZgU9/goAtf/6jStwaZLaBTXQ4o/cDeh9ZzLccUX7iqjlos1dDe4odQJY8uO/5bFeRrdE6lw0HleHF1O6u87mjuwsaP+k1kFGVe5iCmpMbol1jNhGIGDfnVfEkeU5vGd8CEIP6V5bYYCqAx+ORqPzzZI6QcS9EKcx6GQ7yMJXFxZu+Q1rZdF418XF6ns803WFNnufOSXyek+YpU3Zli5zyU8LcRwsXd4XxOatwpGKU7I1a3YQUvbwy3jbp9JyzhAQihTdUCzAtWDp0t7b+Zuc6PKsfTPTNxDp9TaTwaMOSMWaFCUPcOCXsI50uAwIDAQAB",
+  "description": "接 transE 桌面版的本地翻译引擎：术语词表 / 缓存 / 本地模型，网页原位翻译，文本不出本机。",
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "transE 网页翻译",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png"
+    }
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content.js"],
+      "css": ["content.css"],
+      "run_at": "document_idle"
+    }
+  ],
+  "permissions": ["storage", "activeTab"],
+  "host_permissions": ["http://127.0.0.1/*", "http://localhost/*"],
+  "commands": {
+    "toggle-page": {
+      "suggested_key": { "default": "Alt+T" },
+      "description": "翻译 / 恢复当前网页"
+    }
+  }
+}

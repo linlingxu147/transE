@@ -1,0 +1,31 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# 运行时产物：缓存库、截图、临时工作目录
+data/*.db
+data/*.png
+data/_ui/
+data/voice_test/
+work/
+patch-*/
+*.log
+
+# llama.cpp CUDA 运行库：约 800 MB（cublasLt 单个 476 MB），随包分发或按 README 放置，不入库
+tools/llama/bin-cuda/
+
+# 本地配置与密钥
+.env
+settings.local.json
+
+# 编辑器 / 系统
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# WorkBuddy 会话数据（记忆文件可按需单独纳入版本管理）
+.workbuddy/

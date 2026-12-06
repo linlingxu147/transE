@@ -1,0 +1,11 @@
+{
+  "target_lang": "zh",
+  "source_lang": "en",
+  "scene": "desktop",
+  "local_model": "hymt3-1.8b-q4",
+  "glossary_first": true,
+  "llm_enabled": false,
+  "base_url": "https://api.openai.com/v1",
+  "api_key": "",
+  "model": "gpt-4o-mini"
+}

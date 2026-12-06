@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span class="logo"></span>
+      <span class="name">transE</span>
+      <span class="sub">网页本地翻译</span>
+    </div>
+    <div id="conn" class="conn" data-state="checking">
+      <span class="dot"></span><span id="connText">检测中…</span>
+    </div>
+  </header>
+
+  <main id="main">
+    <button id="toggle" class="primary" disabled>翻译本页</button>
+
+    <div class="row">
+      <span class="rowlabel">渲染模式</span>
+      <div class="seg" id="modeSeg">
+        <button data-mode="bilingual" class="on">双语对照</button>
+        <button data-mode="replace">原位替换</button>
+      </div>
+    </div>
+
+    <div class="row">
+      <span class="rowlabel">目标语言</span>
+      <select id="target">
+        <option value="zh">简体中文</option>
+        <option value="en">English</option>
+      </select>
+    </div>
+
+    <div class="row">
+      <span class="rowlabel">划词翻译</span>
+      <label class="switch">
+        <input type="checkbox" id="selection" checked>
+        <span class="track"></span>
+      </label>
+    </div>
+
+    <p class="hint" id="siteHint">本站点会被记住：下次打开自动翻译。快捷键 Alt+T。</p>
+
+    <details id="adv">
+      <summary>高级 · 本地服务地址</summary>
+      <div class="advbody">
+        <input type="text" id="bridgeUrl" spellcheck="false" placeholder="http://127.0.0.1:18765">
+        <div class="advbtns">
+          <button id="saveUrl" class="ghost">保存</button>
+          <button id="retry" class="ghost">重试连接</button>
+        </div>
+        <p class="hint">端口被 Windows 保留段占用时（Hyper-V/WSL2），改 settings.json 的 bridge_port 并在此填同一地址。</p>
+      </div>
+    </details>
+
+    <div id="errBox" class="errbox" hidden>
+      <p id="errText"></p>
+      <p class="hint">二选一：启动 transE 桌面版（run.bat，内置桥接）；<br>或只双击 run_bridge.bat（不开桌面界面）。</p>
+    </div>
+  </main>
+
+  <div id="unsupported" class="unsupported" hidden>
+    <p>此页面不支持翻译</p>
+    <p class="hint">浏览器内部页（chrome:// / edge://）、扩展商店与本地文件页无法注入脚本。请到普通 http/https 网页上使用。若刚重载过扩展，刷新页面即可。</p>
+  </div>
+
+  <footer>
+    <span id="stats">—</span>
+    <span class="ver">v0.1.0 · 全程本机</span>
+  </footer>
+
+  <script src="popup.js"></script>
+</body>
+</html>

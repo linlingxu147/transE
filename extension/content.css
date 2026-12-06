@@ -1,0 +1,137 @@
+/* transE 扩展注入样式。所有自有节点都带 data-transe / transe- 前缀，
+   提取与恢复时按标记识别，绝不碰页面原有样式。 */
+
+/* ---- 双语对照：块级译文，插在原文块末尾 ---- */
+.transe-bi {
+  display: block;
+  box-sizing: border-box;
+  margin: 4px 0 2px;
+  padding: 2px 8px;
+  border-left: 3px solid #ce4a32;
+  background: rgba(206, 74, 50, 0.06);
+  border-radius: 0 4px 4px 0;
+  font-size: 0.95em;
+  line-height: 1.55;
+  opacity: 0.92;
+  color: inherit;
+  font-family: inherit;
+  text-align: start;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+}
+
+/* 非叶块容器里的散文本：行内小字对照 */
+.transe-bi-inline {
+  display: inline;
+  margin-left: 6px;
+  padding: 0 4px;
+  border-left: 2px solid #ce4a32;
+  background: rgba(206, 74, 50, 0.06);
+  font-size: 0.9em;
+  opacity: 0.85;
+  color: inherit;
+}
+
+/* ---- 状态浮条（右下角） ---- */
+.transe-toast {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 2147483647;
+  max-width: 340px;
+  padding: 8px 14px;
+  border-radius: 8px;
+  border: 1px solid #272d37;
+  background: #151920;
+  color: #e4e8ef;
+  font: 12px/1.5 "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
+  cursor: default;
+  user-select: none;
+}
+.transe-toast[data-kind="error"] {
+  border-color: #ce4a32;
+  cursor: pointer;
+}
+.transe-toast[data-kind="error"]::before {
+  content: "●";
+  color: #ce4a32;
+  margin-right: 6px;
+}
+.transe-toast[data-kind="busy"]::before {
+  content: "●";
+  color: #e2836a;
+  margin-right: 6px;
+  animation: transe-blink 1s ease-in-out infinite;
+}
+@keyframes transe-blink {
+  50% { opacity: 0.25; }
+}
+
+/* ---- 划词翻译：小按钮 + 结果气泡 ---- */
+.transe-sel-btn {
+  position: fixed;
+  z-index: 2147483647;
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  border: 1px solid #272d37;
+  background: #ce4a32;
+  color: #fbf3f0;
+  font: 700 13px/24px "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif;
+  text-align: center;
+  cursor: pointer;
+  user-select: none;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+  padding: 0;
+}
+.transe-sel-btn:hover { background: #dc5a40; }
+
+.transe-bubble {
+  position: fixed;
+  z-index: 2147483647;
+  box-sizing: border-box;
+  width: 340px;
+  max-width: calc(100vw - 24px);
+  max-height: 320px;
+  overflow: auto;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid #272d37;
+  background: #151920;
+  color: #e4e8ef;
+  font: 13px/1.6 "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.45);
+  text-align: start;
+}
+.transe-bubble .transe-bubble-src {
+  color: #8b94a3;
+  font-size: 11px;
+  max-height: 72px;
+  overflow: auto;
+  margin-bottom: 6px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid #1e232b;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+}
+.transe-bubble .transe-bubble-out {
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+}
+.transe-bubble .transe-bubble-out[data-state="loading"] { color: #8b94a3; }
+.transe-bubble .transe-bubble-out[data-state="error"] { color: #e2836a; }
+.transe-bubble .transe-bubble-x {
+  position: absolute;
+  top: 6px;
+  right: 8px;
+  width: 18px;
+  height: 18px;
+  border: 0;
+  background: transparent;
+  color: #5e6673;
+  font: 14px/18px "Segoe UI", system-ui, sans-serif;
+  cursor: pointer;
+  padding: 0;
+}
+.transe-bubble .transe-bubble-x:hover { color: #e4e8ef; }
