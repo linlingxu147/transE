@@ -29,7 +29,8 @@ def main() -> int:
     win.show()
 
     shots = [("ui_live.png", 0), ("ui_voice.png", 1),
-             ("ui_text.png", 2), ("ui_models.png", 3)]
+             ("ui_text.png", 2), ("ui_files.png", 3),
+             ("ui_game.png", 4), ("ui_models.png", 5)]
     state = {"i": 0}
 
     def step():

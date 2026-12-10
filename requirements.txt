@@ -31,3 +31,6 @@ soundcard==0.4.6
 # 游戏文件预翻译：字体 cmap 覆盖检查与中文子集替换；brotli 供 woff2 读写。
 fonttools==4.69.1
 brotli==1.2.1
+# 文件翻译：docx 按段落/表格读写；pymupdf 按 PDF 文字行原位回写（自带中日韩字体别名）。
+python-docx==1.2.0
+pymupdf==2.2

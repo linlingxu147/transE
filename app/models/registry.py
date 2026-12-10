@@ -17,6 +17,8 @@ MIRROR = "https://hf-mirror.com"
 CATEGORIES: list[tuple[str, str, str, str]] = [
     ("nmt", "翻译模型", "屏幕取词和语音译文都从这里挑。专用双语模型快，多语模型准。",
      "TRANSLATE"),
+    ("doc", "文档理解", "把 PDF 与图片还原成带版面的段落；扫描件不必先自己 OCR。",
+     "DOCUMENT"),
     ("asr", "语音识别", "把麦克风或系统声音转成文字。模型越大越准，也越慢。",
      "SPEECH TO TEXT"),
     ("spk", "说话人识别", "分开游戏语音里的不同队友，并锁定你要对话的那个人。",
@@ -46,10 +48,10 @@ class FileSpec:
 class ModelSpec:
     id: str
     name: str
-    kind: str            # nmt | asr | spk | ocr
+    kind: str            # nmt | doc | asr | spk | ocr
     src: str
     tgt: str
-    runtime: str         # marian_onnx | llama_server | faster_whisper | onnx_spk | rapidocr | builtin
+    runtime: str         # marian_onnx | llama_server | doc_layout | faster_whisper | onnx_spk | rapidocr | builtin
     quant: str
     speed: int           # 1-5，越大越快
     quality: int         # 1-5，越大越准
@@ -189,6 +191,16 @@ CATALOG: list[ModelSpec] = [
                         1_348_700_000)],
         note="1.8B 生成式翻译模型，102 语种。界面词和整句都明显强于 OPUS-MT。"
              "有 NVIDIA 显卡自动走 CUDA（一屏约 0.2s），否则 CPU 约 1.1s。",
+    ),
+    ModelSpec(
+        id="doc-layout",
+        name="内置版面解析 · PDF / 图片",
+        kind="doc", src="*", tgt="*", runtime="doc_layout", quant="—",
+        speed=4, quality=3, license="本项目 + Apache-2.0 (RapidOCR)",
+        builtin=True,
+        note="文字层优先（零识别误差），整页几乎没有文字时才渲染 2× 走 OCR；"
+             "按左缘与行距重组成段，表格保留行结构。零下载，随客户端内置，"
+             "文件翻译页遇到扫描 PDF 或图片时自动启用。",
     ),
     ModelSpec(
         id="campplus-zh-en",

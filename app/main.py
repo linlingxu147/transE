@@ -26,6 +26,7 @@ from .ui_kit import (
     StatGrid, StatusPill, TabPane, hairline, label, vspace,
 )
 from .ui_kit import apply as apply_theme
+from .ui_files import FilesPage
 from .ui_game import GamePage
 from .ui_models import ModelsPage
 from .ui_text import TextPage
@@ -72,6 +73,8 @@ def load_config() -> dict:
         "voice_type_enter": True,
         "voice_type_window": "",
         "voice_subtitle": True,
+        # 文件翻译的输出目录；空串表示 data/translated
+        "file_output_dir": "",
     }
     if CONFIG_PATH.exists():
         try:
@@ -336,6 +339,10 @@ class ControlPanel(QMainWindow):
         self.text_page = TextPage(self.service, self.mgr,
                                   lambda: self.cfg["target_lang"])
         self.tabs.addTab(self.text_page, "文本翻译")
+        self.files_page = FilesPage(
+            self.service, self.mgr, lambda: self.cfg["target_lang"],
+            self.cfg, save_config)
+        self.tabs.addTab(self.files_page, "文件翻译")
         self.game_page = GamePage()
         self.tabs.addTab(self.game_page, "游戏汉化")
         self.models_page = ModelsPage(self.mgr)
@@ -929,6 +936,7 @@ class ControlPanel(QMainWindow):
             lambda: (self.hotkeys.unregister_all()
                      if getattr(self, "hotkeys", None) is not None else None),
             lambda: self.voice_page.shutdown(),
+            lambda: self.files_page.shutdown(),
             lambda: self.bridge.stop() if self.bridge is not None else None,
             lambda: self.mgr.shutdown(),   # 混元的 llama-server 是子进程
         ):

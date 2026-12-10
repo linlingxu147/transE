@@ -70,4 +70,5 @@ display 到正文跨 2.3×。工具面板密度高，不可能每级都拉 1.45�
 - `app/subtitle.py` —— 底部浮动字幕条（抓屏排除）
 - `app/ui_models.py` —— 模型页：左侧 01–04 分组目录 + 右侧分组卡（下载 / 删除 / 切换引擎）
 - `app/ui_text.py` —— 文本翻译页
-- `python -m app.smoke_ui` —— 四页签截图，输出到 `data/ui_*.png`
+- `app/ui_files.py` —— 文件翻译页：文档与 PDF 混在同一个投放区，按扩展名自动分流
+- `python -m app.smoke_ui` —— 六页签截图，输出到 `data/ui_*.png`

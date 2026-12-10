@@ -48,6 +48,10 @@ class EngineManager(QObject):
         if spec is None:
             self.failed.emit(f"未知模型：{model_id}")
             return
+        if spec.kind != "nmt":
+            # 文档理解 / OCR / 声纹不是翻译引擎，误配进配置也不能把它当引擎加载
+            self.failed.emit(f"{spec.name} 不是翻译模型，不能作为当前引擎")
+            return
         if spec.builtin or spec.runtime == "builtin":
             with self._lock:
                 self._engine = None
