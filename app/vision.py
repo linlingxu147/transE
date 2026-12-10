@@ -188,10 +188,94 @@ class TextBlock:
     meta: dict = field(default_factory=dict)
 
 
+def detect_column_bands(blocks: list[TextBlock], min_rows: int = 2,
+                        min_band: int = 6) -> list[tuple[int, int]]:
+    """找出表格的列分隔带（竖直空白区间），返回 [(左边界, 右边界), ...]。
+
+    做法是「按行统计行内间隙，再跨行找共同间隙」，而不是整帧 x 投影。
+    区别很关键：OCR 偶尔会把同一行的左右单元格连成一个框（文字混成
+    `Weather, date and tReeal-time data`），这种块会把投影上的空白带整个
+    填掉，导致该位置检测不出分隔。按行统计则不受影响——连框那一行只是
+    不贡献间隙，其余各行照常贡献。
+
+    只靠 gap 阈值区分不了「列间距」和「行内词间距」：表格列间距实测可小到
+    20px，而 OCR 把一行拆成两块时的词间距也就几像素，两者量级重叠。
+    必须在整帧上找结构，而不是逐块比较。
+    """
+    if len(blocks) < 2 * min_rows:
+        return []
+    items = sorted(blocks, key=lambda b: (b.rect[1] + b.rect[3] / 2, b.rect[0]))
+    rows: list[list[TextBlock]] = []
+    for b in items:
+        for row in rows:
+            ref = row[0]
+            oy0 = max(ref.rect[1], b.rect[1])
+            oy1 = min(ref.rect[1] + ref.rect[3], b.rect[1] + b.rect[3])
+            if oy1 - oy0 > 0.5 * min(ref.rect[3], b.rect[3]):
+                row.append(b)
+                break
+        else:
+            rows.append([b])
+
+    gaps: list[tuple[int, int, int]] = []      # (行号, 间隙左, 间隙右)
+    for idx, row in enumerate(rows):
+        row.sort(key=lambda b: b.rect[0])
+        for i in range(len(row) - 1):
+            a = row[i].rect[0] + row[i].rect[2]
+            b = row[i + 1].rect[0]
+            if b - a >= min_band:               # 太窄的是字间距
+                gaps.append((idx, a, b))
+    if not gaps:
+        return []
+
+    clusters: list[list] = []                  # [左, 右, {行号}]
+    for idx, a, b in sorted(gaps, key=lambda g: g[1]):
+        for c in clusters:
+            if a < c[1] and b > c[0]:           # 与已有簇重叠
+                c[0] = min(c[0], a)
+                c[1] = max(c[1], b)
+                c[2].add(idx)
+                break
+        else:
+            clusters.append([a, b, {idx}])
+    return [(c[0], c[1]) for c in clusters if len(c[2]) >= min_rows]
+
+
+def detect_column_breaks(blocks: list[TextBlock], min_rows: int = 2,
+                         tol: int = 8, min_band: int = 6) -> list[int]:
+    """列分隔的 x 位置（列带中心）。tol 保留只为兼容旧调用方。"""
+    return [(a + b) // 2
+            for a, b in detect_column_bands(blocks, min_rows, min_band)]
+
+
+def _spans_break(rect: Rect, bands: list[tuple[int, int]]) -> bool:
+    """块本身是否盖住了一整条列分隔带（说明它是通栏正文，不属于某个单元格）。"""
+    if not bands:
+        return False
+    x0, x1 = rect[0], rect[0] + rect[2]
+    return any(x0 <= a and x1 >= b for a, b in bands)
+
+
+def _crosses_break(a: Rect, b: Rect, bands: list[tuple[int, int]]) -> bool:
+    """相邻两块之间的空隙是否压在某条列分隔带上。
+
+    判据必须用带的完整区间，不能用带中心：列带是「所有行左列最右边界」到
+    「右列最左边界」的并集，某一行左列文字特别长时会伸进带里（实测左块右
+    边界 217 落在带 [111, 248] 内），此时用中心点 179 判断会漏判成"没跨列"，
+    两个单元格又被并回一块。
+    """
+    if not bands:
+        return False
+    a_right = a[0] + a[2]
+    b_left = b[0]
+    return any(a_right < bb and b_left > aa for aa, bb in bands)
+
+
 def group_lines(blocks: list[TextBlock]) -> list[TextBlock]:
     """把散落的识别框合成行。不做这一步，一句话会被拆成几段分别翻译。"""
     if not blocks:
         return []
+    bands = detect_column_bands(blocks)
     items = sorted(blocks, key=lambda b: (b.rect[1] + b.rect[3] / 2, b.rect[0]))
     lines: list[list[TextBlock]] = []
     for b in items:
@@ -215,11 +299,14 @@ def group_lines(blocks: list[TextBlock]) -> list[TextBlock]:
 
         # 同一行内间隔过大的块不要合并：典型是同一行左右两个按钮，
         # 背景色完全不同，合成一个框会让底衬盖住另一侧的按钮。
+        # 表格同理：左右单元格一旦并成一块，译文就会横跨整行、把列分隔
+        # 和邻列一起盖掉。gap 阈值分不开这两种情况（表格列间距可小到 20px），
+        # 所以再叠一条结构判据——中间隔着列分隔就一定切开。
         chunks: list[list[TextBlock]] = [[line[0]]]
         for b in line[1:]:
             prev = chunks[-1][-1]
             gap = b.rect[0] - (prev.rect[0] + prev.rect[2])
-            if gap > max(2.0 * h, 48):
+            if gap > max(2.0 * h, 48) or _crosses_break(prev.rect, b.rect, bands):
                 chunks.append([b])
             else:
                 chunks[-1].append(b)
@@ -245,10 +332,19 @@ def group_lines(blocks: list[TextBlock]) -> list[TextBlock]:
     return out
 
 
-def merge_paragraphs(lines: list[TextBlock], max_gap_ratio: float = 0.55) -> list[TextBlock]:
-    """把左缘对齐、行高一致、间距很小的连续行合成段落，改善长文翻译质量。"""
+def merge_paragraphs(lines: list[TextBlock], max_gap_ratio: float = 0.55,
+                     column_bands: list[tuple[int, int]] | None = None) -> list[TextBlock]:
+    """把左缘对齐、行高一致、间距很小的连续行合成段落，改善长文翻译质量。
+
+    表格里同列的相邻行天然满足"左缘对齐、行高一致、间距小"，会被整列并成
+    一个段落——译文于是横跨多行，把这一列的每个单元格都盖掉。检测到列分隔
+    时，只要两块都落在同一个单元格宽度内（不横跨列分隔），就不合并。
+    通栏正文（横跨列分隔）不受影响，照常合并。
+    """
     if len(lines) < 2:
         return lines
+    if column_bands is None:
+        column_bands = detect_column_bands(lines)
     items = sorted(lines, key=lambda b: b.rect[1])
     groups: list[list[TextBlock]] = [[items[0]]]
     for b in items[1:]:
@@ -261,7 +357,11 @@ def merge_paragraphs(lines: list[TextBlock], max_gap_ratio: float = 0.55) -> lis
         # 下界允许轻微重叠：行框高有 1~4px 抖动（hover 下划线/抗锯齿），
         # 若下界贴 0，抖动会让"单行/合并段落"反复翻转，导致整段重翻闪烁。
         close = -0.2 * max(lh, bh) <= gap <= max_gap_ratio * max(lh, bh)
-        if same_height and aligned and close:
+        # 同一列带内的相邻行是表格的两个单元格，不是同一段落的后续行。
+        in_cell = (bool(column_bands)
+                   and not _spans_break(last.rect, column_bands)
+                   and not _spans_break(b.rect, column_bands))
+        if same_height and aligned and close and not in_cell:
             groups[-1].append(b)
         else:
             groups.append([b])

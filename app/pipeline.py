@@ -363,6 +363,12 @@ class Pipeline(QObject):
         for r in self.store.snapshot():
             if not r.tgt:
                 continue
+            # stale = 这块位置已经有新内容、只是新译文还没到。旧译文对应的
+            # 是已经不在画面上的文字，继续画只会压在新内容上（表格滚动时
+            # 表现为旧单元格译文盖在新段落上，两层字叠在一起）。宁可短暂
+            # 露出原文，也不要叠字。
+            if r.meta.get("stale"):
+                continue
             x, y, w, h = r.rect
             items.append(OverlayItem(
                 rid=r.rid,

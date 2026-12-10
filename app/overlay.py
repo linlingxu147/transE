@@ -83,12 +83,45 @@ def _fit_px(text: str, w: float, h: float, cache: dict[int, QFont],
     return best
 
 
+def _drop_overlapping(items: list[OverlayItem], ratio: float = 0.2) -> list[OverlayItem]:
+    """剔除互相重叠的条目，保证任意两条译文不会叠在同一处。
+
+    上游（行/段落重组、区域管理）已经各自防过一轮，但 OCR 偶尔会把整行连同
+    邻列识别成一个框，滚动时也可能留下位置错位的旧区域——这些都会绕过上游
+    的检查。叠字比少画一条更难读，所以这里做最后一道仲裁：按优先级贪心保留
+    （rev 新的优先，其次面积大的），与已保留项重叠超过 ratio（占较小者的比例）
+    的直接丢弃。
+    """
+    if len(items) < 2:
+        return items
+    ordered = sorted(items, key=lambda it: (-it.rev, -(it.rect[2] * it.rect[3]),
+                                           it.rect[1], it.rect[0]))
+    kept: list[OverlayItem] = []
+    for it in ordered:
+        x, y, w, h = it.rect
+        area = max(1, w * h)
+        clash = False
+        for k in kept:
+            kx, ky, kw, kh = k.rect
+            iw = min(x + w, kx + kw) - max(x, kx)
+            ih = min(y + h, ky + kh) - max(y, ky)
+            if iw <= 0 or ih <= 0:
+                continue
+            if iw * ih > ratio * min(area, max(1, kw * kh)):
+                clash = True
+                break
+        if not clash:
+            kept.append(it)
+    return kept
+
+
 def paint_items(painter: QPainter, items: list[OverlayItem], ev_rect: QRectF,
                 opacity_bg: int = 255, font_cache: dict | None = None,
                 draw_patch: bool = True) -> None:
     cache = font_cache if font_cache is not None else {}
     visible = [it for it in items
                if it.text and QRectF(*it.rect).intersects(ev_rect)]
+    visible = _drop_overlapping(visible)
 
     # 第一遍：只铺底衬。底衬外扩后难免与相邻行交叠，若"底衬+文字"逐条画，
     # 后一条的底衬会盖住前一条已画好的字（译文相互遮挡）。先把所有底衬铺完，

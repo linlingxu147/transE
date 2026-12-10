@@ -174,8 +174,11 @@ class RegionStore:
                         match.rect = blk.rect
                         match.score = blk.score
                         match.rev += 1
-                        # 双阶段：保留旧译文继续显示，等新译文就绪再原子替换，
-                        # 避免重翻期间覆盖层消失露出原文（hover/重分组闪烁）。
+                        # 内容变了就撤下旧译文。旧译文对应的是已经不在画面上的
+                        # 文字，而 rect 已经换成新块的——继续画就是拿旧文字盖新
+                        # 内容（表格滚动后旧单元格译文压在新段落上）。宁可让原文
+                        # 短暂露出来，也不要显示一句错的。
+                        match.tgt = ""
                         match.stage = "translating"
                         pending.append(match)
                     else:
@@ -223,20 +226,27 @@ class RegionStore:
             # 未被匹配的旧区域：不立即撤下（撤下会露出原文造成闪烁）。
             # 有新块覆盖的标记 stale 继续显示旧译文，等新区域就绪原子替换；
             # 没有新块覆盖的（文字真被移除）宽限一轮后撤下。
+            #
+            # 两个坑：
+            # 1. 全帧重读是几何权威。没匹配上就是"已不在画面里"，即使与新块
+            #    相交也立即撤下——相交却不匹配，说明这块的内容或位置已经变了，
+            #    继续画旧译文只会压在新内容上（表格滚动时最明显：旧单元格译文
+            #    盖在新段落上）。
+            # 2. 局部脏区里 stale 区域必须每次都计数。旧实现只在"不与任何新块
+            #    相交"时才递增 stale_n，一旦相交就永远停在 stale，store 里会
+            #    永久留着幽灵区域。
             for r in old:
                 if r.rid in consumed:
                     continue
-                if any(_intersects(r.rect, b.rect) for b in blocks):
-                    r.meta["stale"] = True
-                elif full_frame:
+                if full_frame:
+                    self._regions.pop(r.rid, None)
+                    continue
+                n = r.meta.get("stale_n", 0) + 1
+                r.meta["stale_n"] = n
+                if n >= 2:
                     self._regions.pop(r.rid, None)
                 else:
-                    n = r.meta.get("stale_n", 0) + 1
-                    r.meta["stale_n"] = n
-                    if n >= 2:
-                        self._regions.pop(r.rid, None)
-                    else:
-                        r.meta["stale"] = True
+                    r.meta["stale"] = True
 
             # 采样底衬 / 文字色 / L1.5 边缘插值贴片
             if frame is not None:

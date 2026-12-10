@@ -109,11 +109,8 @@ class OcrEngine:
         return canvas, scale
 
     # ------------------------------------------------------------------
-    def run(self, img_bgr: np.ndarray, offset: tuple[int, int] = (0, 0)) -> list[TextBlock]:
-        t0 = time.perf_counter()
-        if img_bgr is None or img_bgr.size == 0:
-            return []
-
+    def _detect(self, img_bgr: np.ndarray, offset: tuple[int, int]) -> list[TextBlock]:
+        """单次检测+识别，返回绝对坐标的块。"""
         canvas, scale = self._to_canvas(img_bgr)
         result, _ = self._engine(canvas)
 
@@ -131,6 +128,57 @@ class OcrEngine:
             rect: Rect = (int(round(x0)), int(round(y0)),
                           max(1, int(round(x1 - x0))), max(1, int(round(y1 - y0))))
             blocks.append(TextBlock(rect=rect, text=text.strip(), score=score))
+        return blocks
+
+    def _resplit_crossing(self, img_bgr: np.ndarray, blocks: list[TextBlock],
+                          offset: tuple[int, int]) -> list[TextBlock]:
+        """把横跨列分隔带的块按带切开、重新识别。
+
+        OCR 的 det 偶尔会把同一行的左右单元格连成一个框，文字混成
+        `Weather, date and tReeal-time data`。这种块在下游没法拆——只有一个
+        rect、一段文字，group_lines 拿它无从下手，译文只能横跨整行、把列分隔
+        线和邻列一起盖掉。只有回到原图、按列分隔带切开再识别一次才能分开。
+
+        只在检测到跨带块时才多跑一次 OCR，正常表格和普通文本不受影响。
+        """
+        from .vision import detect_column_bands
+
+        bands = detect_column_bands(blocks)
+        if not bands:
+            return blocks
+
+        out: list[TextBlock] = []
+        for b in blocks:
+            x, y, w, h = b.rect
+            cross = [bd for bd in bands if x < bd[0] and x + w > bd[1]]
+            if not cross:
+                out.append(b)
+                continue
+            a, bb = cross[0]
+            parts: list[TextBlock] = []
+            for sx, sw in ((x, a - x), (bb, x + w - bb)):
+                if sw < 12:                       # 太窄，切出来也认不出字
+                    continue
+                cx, cy = sx - offset[0], y - offset[1]
+                if cx < 0 or cy < 0 or cy + h > img_bgr.shape[0] \
+                        or cx + sw > img_bgr.shape[1]:
+                    continue
+                crop = np.ascontiguousarray(img_bgr[cy:cy + h, cx:cx + sw])
+                if crop.size == 0:
+                    continue
+                parts.extend(self._detect(crop, (sx, y)))
+            # 切开的两半都没认出来就保留原块，宁可跨列也别把内容弄丢
+            out.extend(parts if parts else [b])
+        return out
+
+    # ------------------------------------------------------------------
+    def run(self, img_bgr: np.ndarray, offset: tuple[int, int] = (0, 0)) -> list[TextBlock]:
+        t0 = time.perf_counter()
+        if img_bgr is None or img_bgr.size == 0:
+            return []
+
+        blocks = self._detect(img_bgr, offset)
+        blocks = self._resplit_crossing(img_bgr, blocks, offset)
 
         self.last_ms = (time.perf_counter() - t0) * 1000
         self.calls += 1
