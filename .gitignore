@@ -29,3 +29,6 @@ Thumbs.db
 
 # WorkBuddy 会话数据（记忆文件可按需单独纳入版本管理）
 .workbuddy/
+
+# 便携版打包产物（体积数 GB，不作为源码入库）
+transE-portable/
