@@ -15,8 +15,12 @@ setup.bat     :: 一次性，幂等，可重复跑
 run.bat       :: 日常启动
 ```
 
-依赖装在项目自带的 `.venv` 里，**不动系统的 anaconda 环境**。
-`setup.bat` 里的 `BASEPY` 默认指向 `E:\anaconda\python.exe`，换机器改这一行即可。
+依赖装在项目自带的 `.venv` 里，**不动系统 Python**。需要先装 **Python 3.13 64 位**（安装时勾选 "Add Python to PATH"）。
+`setup.bat` 会自动探测基础解释器（`py -3.13` → PATH 里的 `python`）；若自动探测不到，可先设环境变量：
+```bat
+set BASEPY=C:\path\to\python.exe
+```
+再双击 `setup.bat`。
 
 六个页签：**实时翻译**（选窗口 → 开始）、**声音翻译**（说一句 → 译成另一种语言）、**文本翻译**（手动输入）、**文件翻译**（文档 / PDF / 图片批量拖入）、**游戏汉化**（游戏资源预翻译）、**模型**（下载 / 切换 / 删除本地模型）。
 
