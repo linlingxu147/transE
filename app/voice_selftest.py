@@ -126,7 +126,7 @@ def speaker_test(model_id: str = "campplus-zh-en") -> bool:
 
     zh = _decode(DATA / "zh.wav")
     en = _decode(DATA / "en.wav")
-    print(f"\n== 声纹 ==")
+    print("\n== 声纹 ==")
     print(f"fbank {kaldi_fbank(zh).shape}（应为 (T, 80)）")
     t0 = time.perf_counter()
     ez, ee = emb.embed(zh), emb.embed(en)

@@ -16,12 +16,12 @@ from PySide6.QtCore import QThread, Qt, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QComboBox, QFileDialog, QHBoxLayout, QHeaderView, QLineEdit, QMessageBox,
-    QPlainTextEdit, QProgressBar, QPushButton, QSplitter, QTableWidget,
-    QTableWidgetItem, QVBoxLayout, QWidget,
+    QPlainTextEdit, QProgressBar, QPushButton, QSizePolicy, QSplitter,
+    QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from .ui_kit import (ACCENT, ACCENT_HI, CANVAS, INK, INK_DIM, INK_FAINT, LINE,
-                     LINE_SOFT, WORLD, hairline, label, vspace)
+                     LINE_SOFT, WORLD, Section, eyebrow, hairline, label, vspace)
 
 ROOT = Path(__file__).resolve().parent.parent
 LANG_NAMES = {"en": "英文", "ja": "日文", "ko": "韩文", "zh": "中文",
@@ -95,20 +95,24 @@ class GamePage(QWidget):
         head.setSpacing(12)
         titles = QVBoxLayout()
         titles.setSpacing(4)
-        titles.addWidget(label("游戏汉化", "title"))
+        titles.addWidget(eyebrow("游戏汉化", "GAME"))
+        titles.addWidget(label("游戏汉化", "display"))
         sub = label("抽出游戏文本 → 批量翻译 → 质检 → 回写补丁。全程不原地改文件，随时可还原。",
                     "faint")
         sub.setWordWrap(True)
         titles.addWidget(sub)
         head.addLayout(titles, 1)
         self.engine_chip = label("引擎 · 未选择", "chip")
-        head.addWidget(self.engine_chip)
+        self.engine_chip.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        head.addWidget(self.engine_chip, 0, Qt.AlignmentFlag.AlignTop)
         root.addLayout(head)
         root.addWidget(vspace(12))
         root.addWidget(hairline())
         root.addWidget(vspace(10))
 
         # ---- 目录 ----
+        sec1 = Section("01", "目录", "PATH", card=False)
+        root.addWidget(sec1)
         dirs = QVBoxLayout()
         dirs.setSpacing(6)
         row1 = QHBoxLayout()
@@ -134,10 +138,12 @@ class GamePage(QWidget):
         self.pick_work.clicked.connect(self._pick_work)
         row2.addWidget(self.pick_work)
         dirs.addLayout(row2)
-        root.addLayout(dirs)
-        root.addWidget(vspace(10))
+        sec1.add_layout(dirs)
+        root.addWidget(vspace(14))
 
         # ---- 参数与工序 ----
+        sec2 = Section("02", "工序", "PIPELINE", card=False)
+        root.addWidget(sec2)
         bar = QHBoxLayout()
         bar.setSpacing(8)
         bar.addWidget(label("源", "meta"))
@@ -159,8 +165,8 @@ class GamePage(QWidget):
         self.backend.setCurrentIndex(0)
         bar.addWidget(self.backend)
         bar.addStretch(1)
-        root.addLayout(bar)
-        root.addWidget(vspace(8))
+        sec2.add_layout(bar)
+        sec2.gap(8)
 
         acts = QHBoxLayout()
         acts.setSpacing(6)
@@ -179,7 +185,7 @@ class GamePage(QWidget):
         self.open_work.setObjectName("link")
         self.open_work.clicked.connect(self._open_work)
         acts.addWidget(self.open_work)
-        root.addLayout(acts)
+        sec2.add_layout(acts)
         root.addWidget(vspace(8))
 
         self.bar = QProgressBar()
@@ -194,12 +200,16 @@ class GamePage(QWidget):
         split.setHandleWidth(10)
         split.setChildrenCollapsible(False)
 
+        # 03/04 编号放在卡内：这两块住在 QSplitter 里，编号若提到卡外，
+        # 两条抬头各要 34px，620 高的默认窗下日志区只剩一条缝。
         log_card = QWidget()
         log_card.setObjectName("card")
         lv = QVBoxLayout(log_card)
-        lv.setContentsMargins(14, 10, 14, 12)
+        lv.setContentsMargins(14, 11, 14, 12)
         lv.setSpacing(6)
         lh = QHBoxLayout()
+        lh.setSpacing(8)
+        lh.addWidget(label("03", "secno"))
         lh.addWidget(label("运行日志", "rowlabel"))
         lh.addStretch(1)
         self.clear_log = QPushButton("清空")
@@ -212,21 +222,28 @@ class GamePage(QWidget):
         self.log_view.setReadOnly(True)
         self.log_view.setPlaceholderText("选好目录后点「抽取」。日志会写在这里。")
         lv.addWidget(self.log_view, 1)
-        log_card.setMinimumHeight(120)
+        # 96 是「抬头 + 两行日志」的下限：再高，560×560 的最小窗下
+        # 两块合计会超过分给分隔条的高度，04 质检的抬头会被整行剪掉。
+        log_card.setMinimumHeight(96)
         split.addWidget(log_card)
 
         table_card = QWidget()
         table_card.setObjectName("card")
         tv = QVBoxLayout(table_card)
-        tv.setContentsMargins(14, 10, 14, 12)
+        tv.setContentsMargins(14, 11, 14, 12)
         tv.setSpacing(6)
         th = QHBoxLayout()
+        th.setSpacing(8)
+        th.addWidget(label("04", "secno"))
         th.addWidget(label("质检结果", "rowlabel"))
         self.table_info = label("译完点「质检」", "mono")
         th.addWidget(self.table_info)
         th.addStretch(1)
         th.addWidget(label("双击译文可改，改完自动记为人工覆盖", "faint"))
         tv.addLayout(th)
+        self.table_empty = label("还没有结果。", "faint")
+        self.table_empty.setContentsMargins(2, 4, 0, 0)
+        tv.addWidget(self.table_empty)
         self.table = QTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels(["文件", "位置", "原文", "译文", "状态"])
         self.table.verticalHeader().setVisible(False)
@@ -415,6 +432,19 @@ class GamePage(QWidget):
         def job():
             from tools.gametrans.translator import build
             cfg = self._settings()
+            if backend == "local" and not (cfg.get("local_model") or "").strip():
+                # settings.json 里没设活动模型时，build() 会拿着空 id 报
+                # "模型 '' 未登记"——页面上看不出该去哪设，直接挑最好的已装模型。
+                from app.models import installed_nmt
+                have = [s.id for s in installed_nmt()]
+                for pref in ("hymt3-7b-q4", "hymt3-1.8b-q4"):
+                    if pref in have:
+                        cfg["local_model"] = pref
+                        break
+                else:
+                    if have:
+                        cfg["local_model"] = have[0]
+                p.sink(f"使用本地模型：{cfg.get('local_model') or '（无可用模型）'}")
             tr = build(backend, cfg, None)
             recs = p.translate(tr, dst, src)
             return {"translated": len(recs)}
@@ -519,6 +549,7 @@ class GamePage(QWidget):
                 self.table.item(i, 4).setToolTip(tip)
         self._loading = False
         self.table.setUpdatesEnabled(True)
+        self.table_empty.setVisible(self.table.rowCount() == 0)
         self.table_info.setText(f"{len(recs)} 条" + ("（显示前 2000）" if len(recs) > 2000 else ""))
 
     def _set(self, row: int, col: int, text: str, color: str) -> None:

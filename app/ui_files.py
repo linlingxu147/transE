@@ -11,63 +11,81 @@ from pathlib import Path
 from PySide6.QtCore import Qt, QObject, Signal, QUrl
 from PySide6.QtGui import QColor, QDesktopServices, QPainter, QPen
 from PySide6.QtWidgets import (
-    QFileDialog, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+    QFileDialog, QHBoxLayout, QLineEdit, QListWidget, QListWidgetItem,
     QProgressBar, QPushButton, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from . import filetranslate as ft
 from .ui_kit import (
-    INK, INK_DIM, INK_FAINT, LINE, LINE_SOFT, WORLD, WORLD_2,
-    hairline, label, vspace,
+    INK, LINE_CONTROL, LINE_SOFT, WELL, WORLD_2,
+    Section, eyebrow, hairline, label, vspace,
 )
 
 _LIST_QSS = f"""
-QListWidget {{ background: {WORLD}; border: 1px solid {LINE_SOFT};
-    border-radius: 8px; padding: 2px; outline: none; }}
-QListWidget::item {{ padding: 7px 9px; border-bottom: 1px solid {LINE_SOFT}; }}
+QListWidget {{ background: {WELL}; border: 1px solid {LINE_SOFT};
+    border-radius: 10px; padding: 2px; outline: none; }}
+QListWidget::item {{ padding: 9px 10px; border-bottom: 1px solid {LINE_SOFT}; }}
 QListWidget::item:hover {{ background: #1B212A; }}
 QListWidget::item:selected {{ background: #2A313D; }}
 """
 
 
 class _DropArea(QWidget):
-    """虚线投放框：拖入或点击都走 picked 信号，扩展名在面板里再筛。"""
+    """虚线投放框：拖入或点击都走 picked 信号，扩展名在面板里再筛。
+
+    两种形态：队列空的时候它就是空态（大块、居中、一句话）；
+    队列有文件时收成 44px 的一条「继续拖入」，不再额外画一张「队列为空」的卡。
+    """
 
     picked = Signal(list)
 
-    def __init__(self, hint: str, parent=None):
+    def __init__(self, hint: str, compact: bool = False, parent=None):
         super().__init__(parent)
         self.setAcceptDrops(True)
         self.setCursor(Qt.PointingHandCursor)
-        self.setFixedHeight(78)
+        self._compact = compact
+        if compact:
+            self.setFixedHeight(44)
+        else:
+            # 空态投放区是「提示」不是「画布」：给到能放下两行字再加一点余量就够，
+            # 剩下的高度留给文件列表，避免一屏只有虚线框。
+            self.setFixedHeight(168)
         self.setToolTip("拖拽多个文件到这里，或点击手动选择")
         self._hot = False
         lay = QVBoxLayout(self)
         lay.setContentsMargins(8, 8, 8, 8)
         lay.setSpacing(4)
-        self.main_hint = label("拖入文件，或点击选择", "rowtitle")
+        if compact:
+            lay.setAlignment(Qt.AlignCenter)
+        self.main_hint = label("继续拖入文件" if compact else "拖入文件，或点击选择",
+                               "rowlabel" if compact else "rowtitle")
         self.main_hint.setAlignment(Qt.AlignCenter)
         lay.addWidget(self.main_hint)
-        self.hint = label(hint, "faint")
-        self.hint.setAlignment(Qt.AlignCenter)
-        lay.addWidget(self.hint)
-        lay.addStretch(1)
+        if not compact:
+            self.hint = label(hint, "note")
+            self.hint.setAlignment(Qt.AlignCenter)
+            self.hint.setWordWrap(True)
+            # 上下各留一段伸缩，两行字才落在虚线框正中，而不是贴在顶边
+            lay.insertStretch(0, 1)
+            lay.addWidget(self.hint)
+            lay.addStretch(1)
 
     def paintEvent(self, event):  # noqa: N802
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
         r = self.rect().adjusted(1, 1, -1, -1)
-        edge = INK if self._hot else LINE if self.isEnabled() else LINE_SOFT
+        edge = INK if self._hot else LINE_CONTROL if self.isEnabled() else LINE_SOFT
         p.setPen(QPen(QColor(edge), 1, Qt.SolidLine if self._hot else Qt.DashLine))
-        p.setBrush(QColor(WORLD_2 if self._hot else WORLD))
+        p.setBrush(QColor(WORLD_2 if self._hot else WELL))
         p.drawRoundedRect(r, 8, 8)
         p.end()
 
     def _set_hot(self, hot: bool) -> None:
         self._hot = hot
-        self.main_hint.setText("松手，加入队列" if hot else "拖入文件，或点击选择")
-        self.main_hint.setStyleSheet(
-            f"color: {INK};" if hot else "")
+        self.main_hint.setText(("松手，加入队列" if hot else "继续拖入文件")
+                               if self._compact else
+                               ("松手，加入队列" if hot else "拖入文件，或点击选择"))
+        self.main_hint.setStyleSheet(f"color: {INK};" if hot else "")
         self.update()
 
     def dragEnterEvent(self, event):  # noqa: N802
@@ -101,6 +119,8 @@ _TYPE_NAMES = {
 class _FilePanel(QWidget):
     """一个混合队列：文档与 PDF 一起收，按扩展名自动路由。"""
 
+    picked = Signal(list)
+
     def __init__(self, title: str, desc: str, exts, parent=None):
         super().__init__(parent)
         self.exts = set(exts)
@@ -110,21 +130,20 @@ class _FilePanel(QWidget):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
-        head = QHBoxLayout()
-        head.setSpacing(8)
-        head.addWidget(label(title, "rowtitle"))
-        head.addWidget(label("自动识别", "chip"))
+        sec = Section("02", title, "QUEUE", card=False)
         self.count = label("0 个", "mono")
-        head.addWidget(self.count)
-        head.addStretch(1)
-        lay.addLayout(head)
-        lay.addWidget(vspace(6))
-        lay.addWidget(label(desc, "faint"))
-        lay.addWidget(vspace(10))
+        sec.head.addWidget(self.count)
+        lay.addWidget(sec)
+        desc_lb = label(desc, "note")
+        desc_lb.setWordWrap(True)
+        sec.add(desc_lb)
+        sec.gap(10)
 
         self.drop = _DropArea("支持多选 · Word / PDF / 图片 / TXT / MD")
-        lay.addWidget(self.drop)
-        lay.addWidget(vspace(8))
+        self.drop_small = _DropArea("", compact=True)
+        self.drop_small.hide()
+        sec.add(self.drop_small)
+        sec.gap(0)
 
         bar = QHBoxLayout()
         bar.setSpacing(6)
@@ -138,39 +157,33 @@ class _FilePanel(QWidget):
         bar.addWidget(self.remove_btn)
         bar.addWidget(self.clear_btn)
         bar.addStretch(1)
-        lay.addLayout(bar)
-        lay.addWidget(vspace(6))
+        sec.add_layout(bar)
+        sec.gap(6)
 
         self.list = QListWidget()
         self.list.setStyleSheet(_LIST_QSS)
         self.list.setSelectionMode(QListWidget.ExtendedSelection)
         self.list.setMinimumHeight(104)
         self.list.setToolTip("双击打开译文；选中后可移除")
+        # 队列空时就是这一块：投放区自己充当空态，不再叠一张「队列为空」的卡
         self.empty = QWidget()
         self.empty.setObjectName("emptybox")
-        self.empty.setStyleSheet(
-            f"QWidget#emptybox {{ background: {WORLD};"
-            f" border: 1px solid {LINE_SOFT}; border-radius: 8px; }}")
         el = QVBoxLayout(self.empty)
-        el.setContentsMargins(0, 34, 0, 0)
-        el.setSpacing(5)
-        t1 = label("队列为空", "rowtitle")
-        t1.setAlignment(Qt.AlignCenter)
-        t2 = label("拖入 Word / PDF / 图片，或点「选择文件」", "faint")
-        t2.setAlignment(Qt.AlignCenter)
-        t2.setWordWrap(True)
-        el.addWidget(t1)
-        el.addWidget(t2)
+        el.setContentsMargins(0, 0, 0, 0)
+        # 投放区贴着工具条走，别在空态里被垂直居中，否则离「选择文件」很远
+        el.addWidget(self.drop, 0, Qt.AlignmentFlag.AlignTop)
         el.addStretch(1)
         self.stack = QStackedWidget()
-        self.stack.addWidget(self.list)
         self.stack.addWidget(self.empty)
+        self.stack.addWidget(self.list)
         self.stack.setCurrentWidget(self.empty)
-        lay.addWidget(self.stack, 1)
+        sec.add(self.stack, 1)
 
         self.remove_btn.clicked.connect(self.remove_selected)
         self.clear_btn.clicked.connect(self.clear)
         self.list.itemDoubleClicked.connect(self._open_item)
+        self.drop.picked.connect(self.picked.emit)
+        self.drop_small.picked.connect(self.picked.emit)
 
     def add(self, paths) -> tuple[int, int]:
         """返回 (新增数, 被过滤数)；同名文件只收一次。"""
@@ -241,14 +254,17 @@ class _FilePanel(QWidget):
         self._sync_count()
 
     def busy(self, busy: bool) -> None:
-        for widget in (self.drop, self.add_btn, self.remove_btn, self.clear_btn):
+        for widget in (self.drop, self.drop_small, self.add_btn,
+                       self.remove_btn, self.clear_btn):
             widget.setEnabled(not busy)
 
     def _sync_count(self) -> None:
         n = len(self.items)
         pending = sum(1 for s in self.state.values() if s != "完成")
         self.count.setText(f"{n} 个" if n == pending else f"{pending}/{n} 待译")
-        self.stack.setCurrentWidget(self.list if n else self.empty)
+        has_files = bool(n)
+        self.stack.setCurrentWidget(self.list if has_files else self.empty)
+        self.drop_small.setVisible(has_files)
 
     def _open_item(self, item: QListWidgetItem) -> None:
         key = item.data(Qt.UserRole)
@@ -283,7 +299,8 @@ class FilesPage(QWidget):
         head.setSpacing(12)
         titles = QVBoxLayout()
         titles.setSpacing(4)
-        titles.addWidget(label("文件翻译", "title"))
+        titles.addWidget(eyebrow("批量翻译", "FILES"))
+        titles.addWidget(label("文件翻译", "display"))
         sub = label("Word、TXT、Markdown、PDF 与图片都拖进同一个窗口，按扩展名自动识别；"
                     "扫描 PDF 和图片会先还原版面再翻译，译完按原格式另存。"
                     "共用实时翻译的引擎与缓存。", "faint")
@@ -299,6 +316,7 @@ class FilesPage(QWidget):
         root.addWidget(vspace(10))
 
         # 输出目录：默认 data/translated，可改并记住
+        s1 = Section("01", "输出", "OUTPUT")
         out_row = QHBoxLayout()
         out_row.setSpacing(8)
         out_row.addWidget(label("输出目录", "rowlabel"))
@@ -312,8 +330,9 @@ class FilesPage(QWidget):
         self.folder_btn.setObjectName("ghost")
         out_row.addWidget(self.browse_btn)
         out_row.addWidget(self.folder_btn)
-        root.addLayout(out_row)
-        root.addWidget(vspace(12))
+        s1.add_layout(out_row)
+        root.addWidget(s1)
+        root.addWidget(vspace(18))
 
         self.panel = _FilePanel(
             "待译文件",
@@ -347,7 +366,7 @@ class FilesPage(QWidget):
         bottom.addWidget(self.go_btn)
         root.addLayout(bottom)
 
-        self.panel.drop.picked.connect(self._picked)
+        self.panel.picked.connect(self._picked)
         self.panel.add_btn.clicked.connect(self._choose)
 
         self.bridge = _Bridge()
@@ -513,3 +532,4 @@ class FilesPage(QWidget):
 
 def _default_output() -> Path:
     return Path(__file__).resolve().parent.parent / "data" / "translated"
+

@@ -10,7 +10,7 @@ import time
 
 import cv2
 import numpy as np
-from PySide6.QtCore import QRect, QTimer, Qt
+from PySide6.QtCore import QRect, QTimer
 from PySide6.QtGui import QImage, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QWidget
 
@@ -74,6 +74,7 @@ def main() -> int:
     pipeline.items_ready.connect(on_items)
     pipeline.stats_ready.connect(on_stats)
     pipeline.status.connect(lambda m: print("  [status]", m))
+    pipeline.warn.connect(lambda m: print("  [warn]", m))
     pipeline.fatal.connect(lambda m: print("  [fatal]", m))
 
     def shoot():

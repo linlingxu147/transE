@@ -19,11 +19,14 @@ from pathlib import Path
 
 from .adapters import pick
 from .guard import check, repair
+from .markup import inner_texts, mask_spans, unmask_spans
 from .units import Unit, load_units, save_units
 
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "backup", "patch"}
 DEFAULT_INCLUDE = ("*.json", "*.csv", "*.tsv", "*.txt", "*.strings", "*.lang",
-                   "*.rxdata", "*.rvdata", "*.rvdata2", "*.locres")
+                   "*.rxdata", "*.rvdata", "*.rvdata2", "*.locres",
+                   "*.png", "*.jpg", "*.jpeg", "*.bmp", "*.webp",
+                   "*.rpy")
 
 # JSONL 必须按 "\n" 切，不能用 str.splitlines()：真实游戏里存在 \x85 / \u2028
 # 这类字符（Ruby 字符串的 NEL、行分隔符），splitlines 会把一条记录劈成两半。
@@ -69,6 +72,73 @@ def sha256(path: Path) -> str:
 
 def human(n: int) -> str:
     return f"{n:,}"
+
+
+def _norm_cmp(text: str) -> str:
+    """比对用的归一化：去空白、去尾部标点。`返回` 与 `返回。` 视为同一译法。"""
+    return re.sub(r"\s+", "", text or "").rstrip("。．.!！?？;；,，、")
+
+
+def _term_in_source(src: str, term: str) -> bool:
+    """术语是否出现在原文里。英文按词边界匹配，避免 `Fire` 命中 `Firefly`。"""
+    if not term:
+        return False
+    if re.fullmatch(r"[A-Za-z0-9_ .'-]+", term):
+        return re.search(rf"(?<![A-Za-z]){re.escape(term)}(?![A-Za-z])",
+                         src, re.I) is not None
+    return term in src
+
+
+def consistency_report(recs: dict, units: dict,
+                       glossary: dict[str, str]) -> dict:
+    """译文一致性：同文不同译 + 术语未落实。
+
+    这两条是新加的：按 (原文, 位置) 分开翻译之后，同一个 `Back` 在设置页和
+    角色面板会得到"返回/背部"，这是正确的；但同一句在同类位置被译成五花八门
+    就不是。所以"同文不同译"只报出来给人看，不当错误——真错的那一半，人一眼
+    就能挑出来。
+    """
+    by_src: dict[str, list[dict]] = {}
+    for uid, r in recs.items():
+        u = units.get(uid)
+        if u is None:
+            continue
+        by_src.setdefault(r["src"], []).append({
+            "dst": r["dst"],
+            "where": f"{u.file} {u.path}",
+            "ctx": u.context,
+        })
+
+    variants: list[dict] = []
+    for src, items in by_src.items():
+        groups: dict[str, dict] = {}
+        for it in items:
+            key = _norm_cmp(it["dst"])
+            g = groups.setdefault(key, {"dst": it["dst"], "where": []})
+            g["where"].append(it["where"])
+        if len(groups) > 1:
+            variants.append({"src": src, "items": list(groups.values())})
+
+    drift: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for uid, r in recs.items():
+        u = units.get(uid)
+        if u is None:
+            continue
+        for term, want in (glossary or {}).items():
+            if not want or (r["src"], term) in seen:
+                continue
+            if not _term_in_source(r["src"], term):
+                continue
+            if want in r["dst"]:
+                continue
+            seen.add((r["src"], term))
+            drift.append({"src": r["src"], "dst": r["dst"], "term": term,
+                          "expected": want, "where": f"{u.file} {u.path}"})
+
+    variants.sort(key=lambda v: -len(v["items"]))
+    drift.sort(key=lambda d: d["term"])
+    return {"variants": variants, "drift": drift}
 
 
 class Project:
@@ -171,60 +241,130 @@ class Project:
         if changed_src:
             self._log(f"原文变化，{human(changed_src)} 条重新翻译")
 
-        # 按源文去重再翻译。同文同译是 NMT 的固有性质，重复调用只是浪费算力；
-        # 同文不同义靠 overrides 逐条覆盖，并在 validate 里单独列出待复核。
-        uniq: dict[str, list[str]] = {}
+        # 按 (原文, 位置) 去重。同文同译是 NMT 的固有性质，重复调用只是浪费
+        # 算力；但**同文不同位置必须分开**——`Back` 在设置页是"返回"，在角色
+        # 身体部件里是"背部"，合并成一条就必然错一半。
+        unit_map = {u.uid: u for u in units}
+        ctx_of = {uid: self._context_hint(u) for uid, u in unit_map.items()}
+        uniq: dict[tuple[str, str], list[str]] = {}
         for u in units:
             if u.uid in done:
                 continue
-            uniq.setdefault(u.source, []).append(u.uid)
-        sources = list(uniq.keys())
-        self._log(f"待翻译：{human(len(sources))} 条去重后文本"
-                  f"（{source}→{target}，后端 {translator.describe()}）")
+            uniq.setdefault((u.source, ctx_of[u.uid]), []).append(u.uid)
+        keys = list(uniq.keys())
+        plain = list(dict.fromkeys(k[0] for k in keys))
+        self._log(f"待翻译：{human(len(keys))} 条（原文 {human(len(plain))} 种，"
+                  f"{source}→{target}，后端 {translator.describe()}）")
 
         overrides = self._load_overrides()
         glossary = self._load_glossary()
+        # 术语表既是"命中即跳过模型"的捷径，也是给模型的偏置：同一句话里
+        # 出现固定术语时，模型按单条翻译容易飘（Aggro→激进、fast travel→
+        # 快速移动），把词表按官方 Terminology 模板塞进 system 能压住。
+        if glossary and hasattr(translator, "glossary"):
+            translator.glossary = dict(glossary)
         hit = 0
         t0 = time.perf_counter()
-        results: dict[str, str] = {}
+        results: dict[tuple[str, str], str] = {}
         bs = getattr(translator, "batch_size", 16)
         # 含裸控制字符的字符串（Ruby 的 \x01、NEL 等）多是引擎内部标记，
         # 送模型只会被吃掉，回写还可能破坏运行时，因此一律保持原文。
-        verbatim = {s for s in sources if _CTRL.search(s) or "\u2028" in s or "\u2029" in s}
-        for s in verbatim:
-            results[s] = s
+        verbatim = {s for s in plain if _CTRL.search(s) or "\u2028" in s or "\u2029" in s}
         if verbatim:
             self._log(f"含控制字符/行分隔符，保持原文：{len(verbatim)} 条")
-        todo = [s for s in sources if s not in glossary and s not in verbatim]
-        for s in sources:
-            if s in glossary:
-                results[s] = glossary[s]
+        todo: list[tuple[str, str]] = []
+        for k in keys:
+            src = k[0]
+            if src in verbatim:
+                results[k] = src
+            elif src in glossary:
+                results[k] = glossary[src]
                 hit += 1
+            else:
+                todo.append(k)
         if hit:
             self._log(f"术语表直接命中：{hit} 条，未送模型")
-        for i in range(0, len(todo), bs):
-            chunk = todo[i:i + bs]
-            try:
-                got = translator.translate_batch(chunk, target, source)
-            except Exception as e:
-                self._log(f"  批次 {i // bs} 失败，本批退回原文：{type(e).__name__}: {e}")
-                got = list(chunk)
-            if len(got) != len(chunk):
-                got = (list(got) + list(chunk))[: len(chunk)]
-            for s, d in zip(chunk, got):
-                results[s] = d.strip() if d and d.strip() else s
-            if (i // bs) % 10 == 0 or i + bs >= len(sources):
-                done_n = min(i + bs, len(todo))
-                el = time.perf_counter() - t0
-                rate = done_n / el if el > 0.05 else 0
-                speed = f"{rate:.1f} 条/秒" if rate else "极快（stub 或全部命中术语表）"
-                self._log(f"  {human(done_n)}/{human(len(todo) or 1)}  "
-                          f"{speed}  已用 {el:.0f}s")
+        # 富文本：标签与标签内文字都换成槽位。只换标签不够——模型会把槽位
+        # 挪位置（7B 实测把 <color>Burns</color> 的跨度挪到了后面的动词短语，
+        # 温度 0/0.2/0.7 都压不住）。
+        masks = {k: mask_spans(k[0]) for k in todo}
+        masked_n = sum(1 for _m, sp in masks.values() if sp)
+        if masked_n:
+            self._log(f"富文本标签遮罩：{masked_n} 条")
+        # 同组短文本：多义词靠它消歧（Fire + Water/Earth/Ice → 火；
+        # Fire + Fire rate/Reload/Ammo → 射击）。只收短文本，按文件索引。
+        file_sources: dict[str, list[str]] = {}
+        for u in units:
+            t = u.source.strip()
+            if len(t) > 40 or "\n" in t:
+                continue
+            lst = file_sources.setdefault(u.file, [])
+            if t not in lst:
+                lst.append(t)
 
-        by_uid = {u.uid: u for u in units}
+        # 按上下文分组：同一批里混着"设置页的 Back"和"角色身体的 Back"，
+        # 提示词只能给一个提示，模型就会一律取第一个义项。分组让同批同语境，
+        # 每批单独把这个位置塞进 system。
+        groups: dict[str, list[tuple[str, str]]] = {}
+        for k in todo:
+            groups.setdefault(k[1], []).append(k)
+        if len(groups) > 1:
+            named = sum(1 for k in groups if k)
+            self._log(f"按上下文分组：{len(groups)} 组（其中 {named} 组带位置提示）")
+        raw: dict[tuple[str, str], str] = {}
+        ckpt = self.work / "_raw_checkpoint.json"
+        if ckpt.is_file():
+            try:
+                saved = json.loads(ckpt.read_text(encoding="utf-8"))
+                for key, val in saved.items():
+                    src, _, ctx = key.partition("\u0000")
+                    raw[(src, ctx)] = val
+                self._log(f"续跑：已有 {human(len(raw))} 条中间结果")
+            except Exception:
+                raw.clear()
+        state = {"done": 0, "ckpt": ckpt}
+        groups = {c: [k for k in items if k not in raw]
+                  for c, items in groups.items()}
+        groups = {c: v for c, v in groups.items() if v}
+        for ctx, items in groups.items():
+            setter = getattr(translator, "set_context", None)
+            if setter is not None:
+                setter(ctx)
+            sib_setter = getattr(translator, "set_siblings", None)
+            if sib_setter is not None:
+                files = {unit_map[uid].file for k in items for uid in uniq[k]}
+                sibs: list[str] = []
+                for f in sorted(files):
+                    for t in file_sources.get(f, []):
+                        if t not in sibs and t not in {k[0] for k in items}:
+                            sibs.append(t)
+                sib_setter(sibs[:24])
+            self._translate_chunk(translator, items, masks, raw, target, source,
+                                  bs, state, t0, len(todo))
+        if hasattr(translator, "set_context"):
+            translator.set_context("")
+        if hasattr(translator, "set_siblings"):
+            translator.set_siblings([])
+
+        inner_map = self._translate_inner(translator, masks, target, source, bs)
+        unmask_fail = 0
+        for k in todo:
+            d = raw.get(k, "")
+            back = unmask_spans(d, masks[k][1], inner_map) if d else None
+            if d and back is None:
+                unmask_fail += 1
+            # 还原失败时保留模型的原始输出（而不是退回原文）：原文看着
+            # "没问题"会把标签丢失藏起来，交给 guard 判成"缺失占位符"
+            # 才是可见的，人能去修。
+            results[k] = back if back is not None else (d or k[0])
+
+        if unmask_fail:
+            self._log(f"标签还原失败、已退回原文：{unmask_fail} 条")
+
+        by_uid = unit_map
         with open(out_path, "a", encoding="utf-8", newline="\n") as f:
-            for src, uids in uniq.items():
-                dst = results.get(src, src)
+            for (src, ctx), uids in uniq.items():
+                dst = results.get((src, ctx), src)
                 for uid in uids:
                     u = by_uid[uid]
                     if uid in overrides:
@@ -254,6 +394,10 @@ class Project:
                     f.write(json.dumps(rec, ensure_ascii=False) + "\n")
                     done[uid] = rec
         el = time.perf_counter() - t0
+        try:
+            ckpt.unlink(missing_ok=True)     # 成功了就不该留中间结果
+        except Exception:
+            pass
         self._log(f"翻译完成：{human(len(done))} 条，用时 {el:.0f}s")
         return list(done.values())
 
@@ -279,6 +423,7 @@ class Project:
             src_keys.setdefault(u.source, set()).add(u.context)
         ambiguous = {s: c for s, c in src_keys.items() if len(c) > 1}
 
+        cons = consistency_report(recs, units, self._load_glossary())
         untranslated = sum(1 for r in recs.values() if r["src"] == r["dst"])
         unreviewd = sum(1 for r in recs.values() if r.get("repairs"))
         from_glossary = sum(1 for r in recs.values() if r.get("engine") == "glossary")
@@ -306,6 +451,8 @@ class Project:
             "reject": sev.get("reject", 0),
             "untranslated": untranslated,
             "ambiguous_sources": len(ambiguous),
+            "same_source_variants": len(cons["variants"]),
+            "glossary_drift": len(cons["drift"]),
             "auto_repaired": unreviewd,
             "from_glossary": from_glossary,
             "files": len(by_file),
@@ -314,10 +461,11 @@ class Project:
         }
         (self.work / "report.json").write_text(
             json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
-        self._write_report_md(report, by_file, needs_review, ambiguous)
+        self._write_report_md(report, by_file, needs_review, ambiguous, cons)
         return report
 
-    def _write_report_md(self, report, by_file, needs_review, ambiguous) -> None:
+    def _write_report_md(self, report, by_file, needs_review, ambiguous,
+                         cons: dict | None = None) -> None:
         w = self.work / "report.md"
         lines = ["# 预翻译质检报告", "",
                  f"- 文本单元：{human(report['total_units'])}",
@@ -331,6 +479,8 @@ class Project:
                  f"- 自动修复：{human(report['auto_repaired'])}",
                  f"- 字体：{report['fonts'].get('verdict', '未检查')}",
                  f"- 同文多上下文：{human(report['ambiguous_sources'])}",
+                 f"- 同文不同译：{human(report.get('same_source_variants', 0))}",
+                 f"- 术语未落实：{human(report.get('glossary_drift', 0))}",
                  f"- 结论：{'可以打包' if report['gate_ok'] else '存在拒绝项，修完再打包'}", "",
                  "## 按文件", "", "| 文件 | 通过 | 复核 | 拒绝 |", "| --- | --- | --- | --- |"]
         for f, c in sorted(by_file.items(), key=lambda kv: -sum(kv[1].values()))[:40]:
@@ -340,9 +490,29 @@ class Project:
             lines.append(f"- `{r['file']}` · `{r['path']}` [{r['severity']}] "
                          f"{'；'.join(r['issues'])}\n  - 原：{r['src']}\n  - 译：{r['dst']}")
         if ambiguous:
-            lines += ["", "## 同文多上下文（前 20 条，建议人工确认）", ""]
+            gl = self._load_glossary()
+            lines += ["", "## 同文多上下文（前 20 条，建议人工确认）", "",
+                      "同一个词落在不同位置，译法本该可能不同。带「术语表」标记的"
+                      "说明它已被词表固定成一个译名，所有位置都会用它。", ""]
             for s, ctxs in list(ambiguous.items())[:20]:
-                lines.append(f"- {s!r} → {' / '.join(sorted(ctxs))}")
+                mark = f"（术语表：{gl[s]}）" if s in gl else ""
+                lines.append(f"- {s!r} → {' / '.join(sorted(ctxs))}{mark}")
+        cons = cons or {"variants": [], "drift": []}
+        if cons["variants"]:
+            lines += ["", "## 同文不同译（前 20 条）", "",
+                      "同一句出现在不同位置却译法不同。位置不同本来就可能有不同"
+                      "译法（返回/背部），请挑出真错的那半。", ""]
+            for v in cons["variants"][:20]:
+                lines.append(f"- {v['src']!r}")
+                for it in v["items"]:
+                    where = "、".join(it["where"][:3])
+                    lines.append(f"  - {it['dst']!r} ← {where}")
+        if cons["drift"]:
+            lines += ["", "## 术语未落实（前 20 条）", "",
+                      "原文出现了术语表里的词，但译文没使用指定译名。", ""]
+            for d in cons["drift"][:20]:
+                lines.append(f"- `{d['term']}` 应译「{d['expected']}」，"
+                             f"实际：{d['dst']!r}（{d['where']}）")
         w.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     # ----------------------------------------------------------- build
@@ -515,6 +685,123 @@ class Project:
         units = {u.uid: u for u in load_units(p)}
         self._units_cache = (units, key)
         return units
+
+    # 行号/命令号这类"位置"对模型没有信息量，还会把同一文件的文本拆成几十个
+    # 单条上下文组（纯文本的 path 是 L0/L1，不是 line 1）。必须过滤掉，
+    # 否则批量被打碎，模型每次都只看到一句，上下文反而更差。
+    _USELESS_CTX = re.compile(
+        r"(line\s*\d+|[lLcC]\d+|cmd\d+|\d+|[a-z]{1,2})", re.I)
+
+    @classmethod
+    def _useful_context(cls, ctx: str) -> str:
+        """只留有信息量的位置提示。抽取器对纯文本给的是 "line 7"、对脚本给的是
+        "cmd12"，这类对模型毫无帮助，塞进提示词只会占位置。"""
+        c = (ctx or "").strip()
+        if not c or cls._USELESS_CTX.fullmatch(c):
+            return ""
+        return c[:160]
+
+    def _context_hint(self, u) -> str:
+        """位置提示：文件 + 完整路径。
+
+        只给 `settings/video` 这类两层路径，7B 仍然把角色的 back 译成"返回"；
+        带上文件名和完整 key（`data/character.json character.body.parts.back`）
+        才能消歧——实测同一批 `Back` 能分出"返回/背部"、`Fire` 分出"开火/火焰"。
+        """
+        file = (getattr(u, "file", "") or "").replace("\\", "/")
+        ctx = (getattr(u, "context", "") or "").strip()
+        path = (getattr(u, "path", "") or "").strip()
+        # 用抽取器给的 context（同文件相邻 key / 说话人 / 表头）作位置提示，
+        # 而不是 path：Ren'Py 的 path 是每块唯一的 id（ep2d1_aef4bb1b），
+        # 拿它当键会让每条各成一组，340 条就是 340 次请求。
+        if ctx and not self._USELESS_CTX.fullmatch(ctx):
+            return self._useful_context(f"{file} {ctx}")
+        if path and not self._USELESS_CTX.fullmatch(path):
+            return self._useful_context(f"{file} {path}")
+        return self._useful_context(file)
+
+    def _ask_batch(self, translator, chunk, payload, target, source,
+                   depth: int = 0) -> list[str]:
+        """送一批；失败就二分重试，最后才退回原文。
+
+        实测一次 HTTP 500（服务端瞬时错误或单条过长）不该毁掉整轮：
+        拆半重试能把问题隔离到那一条，其余照常拿到译文。
+        """
+        try:
+            got = translator.translate_batch(payload, target, source)
+            if isinstance(got, (list, tuple)):
+                return [g if isinstance(g, str) else "" for g in got]
+            return [""] * len(payload)
+        except Exception as e:
+            if len(payload) > 1 and depth < 3:
+                mid = len(payload) // 2
+                return (self._ask_batch(translator, chunk[:mid], payload[:mid],
+                                        target, source, depth + 1)
+                        + self._ask_batch(translator, chunk[mid:], payload[mid:],
+                                          target, source, depth + 1))
+            self._log(f"  批次失败，退回原文：{type(e).__name__}: {e}")
+            return [k[0] for k in chunk]
+
+    def _translate_chunk(self, translator, items: list[tuple[str, str]], masks,
+                         raw: dict,
+                         target: str, source: str, bs: int, state: dict,
+                         t0: float, total: int) -> None:
+        """一组同上下文的文本按批送模型，结果写进 raw[原文]（仍是掩码态）。"""
+        for i in range(0, len(items), bs):
+            chunk = items[i:i + bs]
+            payload = [masks[k][0] for k in chunk]
+            got = self._ask_batch(translator, chunk, payload, target, source)
+            if len(got) != len(chunk):
+                # 兜底必须是原文，不能是 (原文, 位置) 元组：之前这里写
+                # `list(chunk)`，下游 .strip() 直接 AttributeError，整轮跑挂。
+                got = (list(got) + [k[0] for k in chunk])[: len(chunk)]
+            for k, d in zip(chunk, got):
+                raw[k] = d.strip() if d and d.strip() else ""
+            state["done"] += len(chunk)
+            ckpt = state.get("ckpt")
+            if ckpt and state["done"] % 400 < len(chunk):
+                # 全量跑要半小时，中途挂一次就全丢；按批落盘，重跑能接着来
+                tmp = ckpt.with_suffix(".tmp")
+                tmp.write_text(json.dumps(
+                    {f"{k[0]}\u0000{k[1]}": v for k, v in raw.items()},
+                    ensure_ascii=False), encoding="utf-8")
+                tmp.replace(ckpt)
+            if (i // bs) % 10 == 0 or state["done"] >= total:
+                el = time.perf_counter() - t0
+                rate = state["done"] / el if el > 0.05 else 0
+                speed = f"{rate:.1f} 条/秒" if rate else "极快（stub 或全部命中术语表）"
+                self._log(f"  {human(state['done'])}/{human(total or 1)}  "
+                          f"{speed}  已用 {el:.0f}s")
+
+    def _translate_inner(self, translator, masks, target: str, source: str,
+                         bs: int) -> dict[str, str]:
+        """第二遍：把标签内文字单独翻一批。
+
+        它们已经从整句里摘成槽位了，必须自己走一次模型；失败就留原文
+        （下游 guard 会把它判成"标签内文字未翻译"），不能整条退回。
+        """
+        texts: list[str] = []
+        for _s, (_m, spans) in masks.items():
+            for t in inner_texts(spans):
+                if t not in texts:
+                    texts.append(t)
+        if not texts:
+            return {}
+        out: dict[str, str] = {}
+        for i in range(0, len(texts), max(1, bs)):
+            part = texts[i:i + max(1, bs)]
+            try:
+                got = translator.translate_batch(part, target, source)
+            except Exception as e:
+                self._log(f"  标签内文字批次失败，保持原文：{type(e).__name__}: {e}")
+                continue
+            for src_t, dst_t in zip(part, got):
+                dst_t = (dst_t or "").strip()
+                if dst_t and "{{s" not in dst_t:
+                    out[src_t] = dst_t
+        if out:
+            self._log(f"标签内文字单独翻译：{len(out)} 条")
+        return out
 
     def _load_overrides(self) -> dict[str, str]:
         """overrides.json 是用户手改/界面写的，格式可能不干净：坏条目跳过，不拖垮质检。"""

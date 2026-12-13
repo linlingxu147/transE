@@ -19,8 +19,10 @@ _ALNUM = re.compile(r"[A-Za-z0-9]")
 
 
 def _union(a: Rect, b: Rect) -> Rect:
-    x0 = min(a[0], b[0]); y0 = min(a[1], b[1])
-    x1 = max(a[0] + a[2], b[0] + b[2]); y1 = max(a[1] + a[3], b[1] + b[3])
+    x0 = min(a[0], b[0])
+    y0 = min(a[1], b[1])
+    x1 = max(a[0] + a[2], b[0] + b[2])
+    y1 = max(a[1] + a[3], b[1] + b[3])
     return (x0, y0, x1 - x0, y1 - y0)
 
 
@@ -433,9 +435,9 @@ def looks_like_code(text: str) -> bool:
     kv = len(_KV_ANY.findall(t))
     snakes = len(_SNAKE.findall(t))
     braces = t.count("{") + t.count("}")
-    lines = [l for l in t.splitlines() if l.strip()]
-    structured = sum(1 for l in lines
-                     if _CODE_KV_LINE.match(l) or _CODE_BRACE_LINE.match(l))
+    lines = [line for line in t.splitlines() if line.strip()]
+    structured = sum(1 for line in lines
+                     if _CODE_KV_LINE.match(line) or _CODE_BRACE_LINE.match(line))
     if len(lines) >= 2 and structured >= max(2, int(0.6 * len(lines))):
         return True
     if len(lines) == 1:
@@ -486,7 +488,8 @@ def edge_patch(frame_bgra: np.ndarray, rect: Rect, pad: int = 4) -> np.ndarray |
         return None
     x0 = max(0, x - pad)
     x1 = min(W - 1, x + w + pad)
-    y0 = max(0, y); y1 = min(H, y + h)
+    y0 = max(0, y)
+    y1 = min(H, y + h)
     if x1 <= x0 or y1 <= y0:
         return None
 

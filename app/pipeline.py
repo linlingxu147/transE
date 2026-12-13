@@ -13,6 +13,7 @@ from dataclasses import dataclass
 import numpy as np
 from PySide6.QtCore import QObject, Signal
 
+from .log import get_logger
 from .ocr import OcrEngine
 from .overlay import OverlayItem, bgra_to_qimage
 from .store import RegionStore
@@ -53,6 +54,10 @@ class Pipeline(QObject):
     stats_ready = Signal(dict)
     status = Signal(str)
     fatal = Signal(str)
+    # 异常必须与进度分开：以前三处异常都走 status，而 status 在主窗口接的是
+    # _show_hint(msg, "ok")，于是"捕获异常/OCR 异常/翻译异常"全都以正常样式
+    # 显示——用户看到绿灯，实际上这一环已经哑了。
+    warn = Signal(str)
     geometry_changed = Signal(int, int, int, int, float)  # 物理 x,y,w,h, dpr
 
     def __init__(self, cache, target_lang: str = "zh", primary=None, service=None,
@@ -75,9 +80,9 @@ class Pipeline(QObject):
         self._threads: list[threading.Thread] = []
 
         self._hwnd: int | None = None
-        self._capturer: ScreenCapturer | None = None
         self._dpr = 1.0
         self._seq = 0
+        self._session = 0           # 每轮 start 递增：没退干净的旧线程据此退出
         self._frame_count = 0
         self._ocr_count = 0
         self._t_start = 0.0
@@ -101,6 +106,7 @@ class Pipeline(QObject):
         # 不把 epoch 归零：上一轮残留的 OCR 任务若还是 0，会在新一轮
         # store.clear() 之后把旧画面识别成新译文。递增代号让它们直接作废。
         self._epoch += 1
+        self._session += 1
         self.store.clear()
         for q in (self._ocr_q, self._tx_q):
             while True:
@@ -109,13 +115,18 @@ class Pipeline(QObject):
                 except queue.Empty:
                     break
 
-        self._threads = [
+        # 上一轮 stop() 没退干净的线程必须留在表里：句柄一丢就再也没人 join，
+        # 而抓屏器归捕获线程所有（见 stop() 的注释）。旧线程靠 _session/_epoch
+        # 换代自己退出，新的 4 条照起。
+        self._threads = [t for t in self._threads if t.is_alive()]
+        fresh = [
             threading.Thread(target=self._capture_loop, name="capture", daemon=True),
             threading.Thread(target=self._ocr_loop, name="ocr", daemon=True),
             threading.Thread(target=self._translate_loop, name="translate", daemon=True),
             threading.Thread(target=self._stats_loop, name="stats", daemon=True),
         ]
-        for t in self._threads:
+        self._threads.extend(fresh)
+        for t in fresh:
             t.start()
         self.status.emit("已启动")
 
@@ -123,10 +134,9 @@ class Pipeline(QObject):
         self._running.clear()
         for t in self._threads:
             t.join(timeout=1.5)
-        self._threads.clear()
-        if self._capturer is not None:
-            self._capturer.close()
-            self._capturer = None
+        # 没退干净的线程留着，下次 stop 还能再 join。抓屏器归捕获线程所有：
+        # 它可能正卡在 PrintWindow 里，这时候删 DIB 就是 use-after-free。
+        self._threads = [t for t in self._threads if t.is_alive()]
         self.status.emit("已停止")
 
     def set_paused(self, flag: bool) -> None:
@@ -147,6 +157,11 @@ class Pipeline(QObject):
     def set_target_lang(self, lang: str) -> None:
         self.target_lang = lang
 
+    def set_dpr(self, dpr: float) -> None:
+        """目标窗口移到缩放不同的显示器时由主窗更新（几何信号驱动）。"""
+        if dpr > 0:
+            self._dpr = dpr
+
     def set_primary(self, primary) -> None:
         self.service.primary = primary
 
@@ -160,80 +175,89 @@ class Pipeline(QObject):
     # ---------------- 感知环 ----------------
     def _capture_loop(self) -> None:
         interval = 1.0 / 12.0
-        while self._running.is_set():
-            t0 = time.perf_counter()
-            try:
-                if self._paused.is_set():
-                    time.sleep(0.05)
-                    continue
-                if self._hwnd is None:
-                    time.sleep(0.1)
-                    continue
-                rect = get_window_rect(self._hwnd)
-                if not rect:
-                    time.sleep(0.2)
-                    continue
-                x, y, w, h = rect
-                if w < 64 or h < 64:
-                    time.sleep(0.2)
-                    continue
-
-                if self._capturer is None or (self._capturer.width, self._capturer.height) != (w, h):
-                    if self._capturer is not None:
-                        self._capturer.close()
-                    self._capturer = ScreenCapturer(w, h, hwnd=self._hwnd)
-                    self.differ.reset()
-                    self.motion.reset()
-                    self._scrolling = False
-                    self.store.clear()
-
-                if rect != self._last_geom:
-                    self._last_geom = rect
-                    self.geometry_changed.emit(x, y, w, h, self._dpr)
-
-                frame = self._capturer.grab(x, y)
-                with self._stats_lock:
-                    self._frame_count += 1
-
-                # —— 滚动运动补偿 ——
-                # 检测到整帧位移：区域随内容平移并立即上屏（译文跟着滚），
-                # 本轮不做 OCR——滚动中的半行碎片只会产出横纹和幽灵区域。
-                shift = self.motion.update(frame)
-                now = time.perf_counter()
-                if shift is not None:
-                    if not self._scrolling:
-                        self._scrolling = True
-                        # 滚动开始立即收起覆盖层：开环位移积分必有测量偏差，
-                        # 跟手显示会让底衬压到邻行/露出原文字顶（横纹、压字）。
-                        # 收起后停稳再干净显示，观感远好于错位的译文。
-                        self.items_ready.emit([])
-                    self._last_motion = now
-                    self._epoch += 1   # 作废队列里滚动前的旧帧任务
-                    # 内部仍随内容平移，停稳后 IoU 能对上、复用已有译文
-                    self.store.shift_all(shift[0], shift[1], (w, h))
-                    # 滚动中提高采样率，停稳判定更跟手
-                    time.sleep(max(0.0, 1.0 / 20.0 - (time.perf_counter() - t0)))
-                    continue
-                if self._scrolling:
-                    if now - self._last_motion < 0.18:
-                        time.sleep(max(0.0, interval - (time.perf_counter() - t0)))
+        session = self._session
+        # 抓屏器归本线程所有：stop() 只发停止信号，删除 DIB 由线程退出时自己
+        # 做——它可能正卡在 PrintWindow 里，外部抢着关就是 use-after-free。
+        cap: ScreenCapturer | None = None
+        try:
+            while self._running.is_set() and session == self._session:
+                t0 = time.perf_counter()
+                try:
+                    if self._paused.is_set():
+                        time.sleep(0.05)
                         continue
-                    # 停稳：先按平移后的坐标恢复显示，再全帧重读吸附修正
-                    self._scrolling = False
-                    self.differ.reset()
-                    self.motion.reset()
-                    self._emit_items()
+                    if self._hwnd is None:
+                        time.sleep(0.1)
+                        continue
+                    rect = get_window_rect(self._hwnd)
+                    if not rect:
+                        time.sleep(0.2)
+                        continue
+                    x, y, w, h = rect
+                    if w < 64 or h < 64:
+                        time.sleep(0.2)
+                        continue
 
-                rois = self.differ.compute(frame)
-                if rois:
-                    self._enqueue_frame(_FrameJob(rois, frame, self._seq, self._epoch))
-                    self._seq += 1
+                    if cap is None or (cap.width, cap.height) != (w, h):
+                        if cap is not None:
+                            cap.close()
+                        cap = ScreenCapturer(w, h, hwnd=self._hwnd)
+                        self.differ.reset()
+                        self.motion.reset()
+                        self._scrolling = False
+                        self.store.clear()
 
-                dt = time.perf_counter() - t0
-                time.sleep(max(0.0, interval - dt))
-            except Exception as exc:
-                self.status.emit(f"捕获异常：{exc}")
-                time.sleep(0.3)
+                    if rect != self._last_geom:
+                        self._last_geom = rect
+                        self.geometry_changed.emit(x, y, w, h, self._dpr)
+
+                    frame = cap.grab(x, y)
+                    with self._stats_lock:
+                        self._frame_count += 1
+
+                    # —— 滚动运动补偿 ——
+                    # 检测到整帧位移：区域随内容平移并立即上屏（译文跟着滚），
+                    # 本轮不做 OCR——滚动中的半行碎片只会产出横纹和幽灵区域。
+                    shift = self.motion.update(frame)
+                    now = time.perf_counter()
+                    if shift is not None:
+                        if not self._scrolling:
+                            self._scrolling = True
+                            # 滚动开始立即收起覆盖层：开环位移积分必有测量偏差，
+                            # 跟手显示会让底衬压到邻行/露出原文字顶（横纹、压字）。
+                            # 收起后停稳再干净显示，观感远好于错位的译文。
+                            self.items_ready.emit([])
+                        self._last_motion = now
+                        self._epoch += 1   # 作废队列里滚动前的旧帧任务
+                        # 内部仍随内容平移，停稳后 IoU 能对上、复用已有译文
+                        self.store.shift_all(shift[0], shift[1], (w, h))
+                        # 滚动中提高采样率，停稳判定更跟手
+                        time.sleep(max(0.0, 1.0 / 20.0 - (time.perf_counter() - t0)))
+                        continue
+                    if self._scrolling:
+                        if now - self._last_motion < 0.18:
+                            time.sleep(max(0.0, interval - (time.perf_counter() - t0)))
+                            continue
+                        # 停稳：先按平移后的坐标恢复显示，再全帧重读吸附修正
+                        self._scrolling = False
+                        self.differ.reset()
+                        self.motion.reset()
+                        self._emit_items()
+
+                    rois = self.differ.compute(frame)
+                    if rois:
+                        self._enqueue_frame(_FrameJob(rois, frame, self._seq, self._epoch))
+                        self._seq += 1
+
+                    dt = time.perf_counter() - t0
+                    time.sleep(max(0.0, interval - dt))
+                except Exception as exc:
+                    get_logger("pipeline.capture").warning("捕获异常", exc_info=True)
+                    self.warn.emit(f"捕获异常：{exc}")
+                    time.sleep(0.3)
+        finally:
+            if cap is not None:
+                cap.close()
 
     def _enqueue_frame(self, job: _FrameJob) -> None:
         try:
@@ -265,8 +289,10 @@ class Pipeline(QObject):
             for r in self.store.snapshot():
                 if _overlaps(grown, r.rect):
                     grown = _union(grown, r.rect)
-            x0 = max(0, grown[0]); y0 = max(0, grown[1])
-            x1 = min(W, grown[0] + grown[2]); y1 = min(H, grown[1] + grown[3])
+            x0 = max(0, grown[0])
+            y0 = max(0, grown[1])
+            x1 = min(W, grown[0] + grown[2])
+            y1 = min(H, grown[1] + grown[3])
             grown = (x0, y0, max(1, x1 - x0), max(1, y1 - y0))
             if grown == cur:
                 break
@@ -274,6 +300,7 @@ class Pipeline(QObject):
         return cur
 
     def _ocr_loop(self) -> None:
+        session = self._session
         try:
             engine = OcrEngine()
         except Exception as exc:
@@ -281,7 +308,7 @@ class Pipeline(QObject):
             return
         self.status.emit("OCR 引擎就绪")
 
-        while self._running.is_set():
+        while self._running.is_set() and session == self._session:
             try:
                 job: _FrameJob = self._ocr_q.get(timeout=0.25)
             except queue.Empty:
@@ -320,11 +347,13 @@ class Pipeline(QObject):
                 # set_items 内部按差异判脏，无变化时是空操作。
                 self._emit_items()
             except Exception as exc:
-                self.status.emit(f"OCR 异常：{exc}")
+                get_logger("pipeline.ocr").warning("OCR 异常", exc_info=True)
+                self.warn.emit(f"OCR 异常：{exc}")
 
     # ---------------- 表达环 ----------------
     def _translate_loop(self) -> None:
-        while self._running.is_set():
+        session = self._session
+        while self._running.is_set() and session == self._session:
             batch: list[_TextJob] = []
             deadline = time.perf_counter() + 0.05
             while len(batch) < 16 and time.perf_counter() < deadline:
@@ -354,7 +383,8 @@ class Pipeline(QObject):
                     self.store.apply_translation(job.rid, job.rev, out)
                 self._emit_items()
             except Exception as exc:
-                self.status.emit(f"翻译异常：{exc}")
+                get_logger("pipeline.translate").warning("翻译异常", exc_info=True)
+                self.warn.emit(f"翻译异常：{exc}")
                 time.sleep(0.1)
 
     def _emit_items(self) -> None:
@@ -385,7 +415,8 @@ class Pipeline(QObject):
 
     # ---------------- 统计 ----------------
     def _stats_loop(self) -> None:
-        while self._running.is_set():
+        session = self._session
+        while self._running.is_set() and session == self._session:
             time.sleep(0.5)
             with self._stats_lock:
                 frames = self._frame_count

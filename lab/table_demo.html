@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>transE Lab · table extraction demo</title>
+<style>
+  html, body { margin: 0; min-height: 100%; background: #f4f2ec; color: #23262b;
+               font-family: "Segoe UI", sans-serif; }
+  .sheet { max-width: 980px; margin: 56px auto; padding: 40px 48px 56px;
+           background: #ffffff; border: 1px solid #d9d4c8; border-radius: 14px;
+           box-shadow: 0 12px 40px rgba(40, 35, 20, .10); }
+  h1 { margin: 0 0 6px; font-size: 30px; }
+  p.sub { margin: 0 0 30px; color: #6b6f76; font-size: 16px; }
+  table { width: 100%; border-collapse: collapse; font-size: 22px; }
+  th, td { padding: 14px 18px; border: 1px solid #b9b3a4; text-align: right; }
+  th:first-child, td:first-child { text-align: left; }
+  thead th { background: #edeadf; font-weight: 700; font-size: 20px; }
+  tbody tr:nth-child(even) { background: #faf8f2; }
+  tfoot td { font-weight: 700; background: #f1ede1; }
+  .note { margin-top: 26px; font-size: 15px; color: #777b82; }
+</style>
+</head>
+<body>
+<div class="sheet">
+  <h1>Quarterly Revenue by Region (USD)</h1>
+  <p class="sub">Fictional data for table-extraction testing. Capture the table with Lens and press “提取表格”.</p>
+  <table>
+    <thead>
+      <tr><th>Region</th><th>Q1</th><th>Q2</th><th>Q3</th><th>Q4</th><th>FY total</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>North America</td><td>4.2M</td><td>4.8M</td><td>5.1M</td><td>6.3M</td><td>20.4M</td></tr>
+      <tr><td>Europe</td><td>3.1M</td><td>3.4M</td><td>3.9M</td><td>4.4M</td><td>14.8M</td></tr>
+      <tr><td>Asia Pacific</td><td>2.7M</td><td>3.2M</td><td>3.8M</td><td>4.9M</td><td>14.6M</td></tr>
+      <tr><td>Latin America</td><td>1.1M</td><td>1.3M</td><td>1.5M</td><td>1.8M</td><td>5.7M</td></tr>
+    </tbody>
+    <tfoot>
+      <tr><td>Total</td><td>11.1M</td><td>12.7M</td><td>14.3M</td><td>17.4M</td><td>55.5M</td></tr>
+    </tfoot>
+  </table>
+  <p class="note">The last row is a formula total; it should be treated as data, not derived.</p>
+</div>
+</body>
+</html>

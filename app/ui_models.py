@@ -21,7 +21,7 @@ from .models import (
 )
 from .ui_kit import (
     ACCENT_HI, FONT_MONO, INK, INK_DIM, INK_FAINT,
-    SegMeter, hairline, label, vspace,
+    SegMeter, eyebrow, hairline, label, vspace,
 )
 
 
@@ -65,7 +65,7 @@ class _RailItem(QWidget):
         self._active = on
         if on:
             self.setStyleSheet(
-                f"#railitem {{ background:#2A1E1A; border:none; border-radius:7px; }}")
+                "#railitem { background:#2A1E1A; border:none; border-radius:7px; }")
             self.num.setStyleSheet(
                 f"color:{ACCENT_HI}; font-family:'{FONT_MONO}'; font-size:11px;"
                 f" background:transparent; border:none;")
@@ -320,11 +320,7 @@ class ModelsPage(QWidget):
         outer.setSpacing(0)
 
         # 页眉：小字眉标 + 大标题，右侧是磁盘占用（对应参考图的「保存时机」）
-        eyebrow = label("MODELS  ·  本地模型库", "mono")
-        eyebrow.setStyleSheet(
-            f"color:{INK_FAINT}; font-family:'{FONT_MONO}'; font-size:9px;"
-            f" letter-spacing:2px;")
-        outer.addWidget(eyebrow)
+        outer.addWidget(eyebrow("本地模型库", "MODELS"))
         outer.addWidget(vspace(4))
 
         head = QHBoxLayout()
@@ -352,11 +348,13 @@ class ModelsPage(QWidget):
         cats = catalog_by_kind()
 
         body = QHBoxLayout()
-        body.setSpacing(18)
+        body.setSpacing(12)
 
         # 左栏：01–04 编号目录
+        # 142 + 12 的间距：右栏比原来宽 24px。少这 24px，opus-mt 那条说明
+        # 会把「推荐默认。」的「认。」掉到第二行，一条两字的孤行很显眼。
         rail = QWidget()
-        rail.setFixedWidth(150)
+        rail.setFixedWidth(142)
         rail_lay = QVBoxLayout(rail)
         rail_lay.setContentsMargins(0, 2, 0, 0)
         rail_lay.setSpacing(2)
@@ -371,6 +369,7 @@ class ModelsPage(QWidget):
             self.rail_items[kind] = item
             rail_lay.addWidget(item)
         rail_lay.addStretch(1)
+        self.rail = rail
         body.addWidget(rail, 0)
 
         # 右栏：可滚动的分组卡片
@@ -396,7 +395,7 @@ class ModelsPage(QWidget):
         outer.addWidget(vspace(8))
         self.msg = label("", "meta")
         self.msg.setWordWrap(True)
-        self.msg.setContentsMargins(168, 0, 0, 0)
+        self.msg.setContentsMargins(154, 0, 0, 0)
         outer.addWidget(self.msg)
 
         self.mgr.loading.connect(lambda n: self._say(f"正在加载 {n}…", "meta"))
@@ -405,6 +404,16 @@ class ModelsPage(QWidget):
         self.refresh_all()
         if cats:
             self._set_rail(cats[0][0])
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        # 最小窗（560）下把分类目录收起：它只是跳转索引，卡片本身仍按序排好，
+        # 不收会把右列的「设为当前引擎」挤到视口外面点不到。宽窗一律显示。
+        on = self.width() >= 640
+        self.rail.setVisible(on)
+        msg = getattr(self, "msg", None)
+        if msg is not None:      # 状态行原本缩进到右栏起点（150 + 18），收栏后归零
+            msg.setContentsMargins(154 if on else 0, 0, 0, 0)
 
     # ---------------- 分组 ----------------
     def _add_section(self, kind: str, title: str, desc: str, code: str,

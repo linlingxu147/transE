@@ -1,0 +1,75 @@
+{
+  "when": "2026-12-10 23:24:31",
+  "screen": {
+    "logical": [
+      1707,
+      1067
+    ],
+    "dpr": 1.5
+  },
+  "uia": {
+    "ok": true,
+    "median_ms": 0.28,
+    "runs_ms": [
+      0.37,
+      0.28,
+      0.28,
+      0.26,
+      0.23
+    ],
+    "text": "。The quick brown fox jumps over the lazy dog."
+  },
+  "win_ocr": {
+    "ok": true,
+    "median_ms": 21.5,
+    "runs_ms": [
+      40.4,
+      21.5,
+      21.3
+    ],
+    "lines": 34,
+    "words": 38
+  },
+  "rapid": {
+    "ok": true,
+    "cold_ms": 2116.7,
+    "median_ms": 959.8,
+    "runs_ms": [
+      893.0,
+      959.8,
+      1041.5
+    ],
+    "boxes": 36,
+    "cell_accuracy": 1.0,
+    "misses": [],
+    "markdown": "| Region | Q1 | Q2 | Q3 | Q4 | FY total |\n| --- | --- | --- | --- | --- | --- |\n| North America | 4.2M | 4.8M | 5.1M | 6.3M | 20.4M |\n| Europe | 3.1M | 3.4M | 3.9M | 4.4M | 14.8M |\n| Asia Pacific | 2.7M | 3.2M | 3.8M | 4.9M | 14.6M |\n| Latin America | 1.1M | 1.3M | 1.5M | 1.8M | 5.7M |\n| Total | 11.1M | 12.7M | 14.3M | 17.4M | 55.5M |"
+  },
+  "win_grid": {
+    "cell_accuracy": 0.083,
+    "misses": [
+      "r0c1 want='Q1' got=''",
+      "r0c2 want='Q2' got='QI'",
+      "r0c3 want='Q3' got=''",
+      "r0c4 want='Q4' got=''",
+      "r0c5 want='FY total' got='Q4'",
+      "r1c0 want='North America' got='North'"
+    ],
+    "markdown": "| Region |  | QI |  |  | Q4 | FY total |\n| --- | --- | --- | --- | --- | --- | --- |\n| North | America | 4.2M | 4.8M | 5.1M | 6.3M | 20.4M |\n| Europe |  | 3.1M | 3.4M | 3.9M | 4.4M | 14.8M |\n| Asia | Pacific | 2.7M | 3.2M | 3.8M | 4.9M | 14.6M |\n| Latin | America | 1.1M | 1.3M | 1.5M | 1.8M | 5.7M |\n| Total |  | 11.1M | 12.7M | 14.3M | 17.4M | 55.5M |"
+  },
+  "mt": {
+    "ok": true,
+    "model": "Hy-MT3 1.8B · Q4 · CUDA",
+    "load_ms": 1230,
+    "engine_ms": 145,
+    "wall_ms": 145,
+    "output": "这句话被绘制到了画布上。没有文本节点，没有UI自动化范围，也没有DOM供读者借用。"
+  },
+  "qwen": {
+    "ok": true,
+    "ensure_ms": 20,
+    "answer_ms": 75,
+    "output": "合计列用于计算各个地区在不同季度的总数据。"
+  },
+  "gpu": "6205 MiB, 8151 MiB, NVIDIA GeForce RTX 5060 Laptop GPU",
+  "rss_mb": 0.0
+}

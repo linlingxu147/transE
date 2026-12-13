@@ -6,7 +6,6 @@
 """
 from __future__ import annotations
 
-import os
 import sys
 import time
 from pathlib import Path
@@ -15,7 +14,7 @@ from pathlib import Path
 # 绘制出来全是方框。QImage 离屏绘制不需要显示窗口。
 import cv2
 import numpy as np
-from PySide6.QtCore import QRectF, Qt
+from PySide6.QtCore import QRectF
 from PySide6.QtGui import QGuiApplication, QImage, QPainter
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -68,7 +67,7 @@ def grab_window(index: int | None) -> tuple[np.ndarray, str]:
 
 def main() -> int:
     DATA.mkdir(exist_ok=True)
-    app = QGuiApplication.instance() or QGuiApplication([])
+    _app = QGuiApplication.instance() or QGuiApplication([])
 
     idx = None
     for a in sys.argv[1:]:

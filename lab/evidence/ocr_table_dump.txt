@@ -1,0 +1,67 @@
+lines: 33
+LINE y=  41 x=  36 w=  95 h= 30 :: 'Region'
+    words: [('Region', 36, 41)]
+LINE y=  43 x= 532 w=  35 h= 24 :: 'QI'
+    words: [('QI', 532, 43)]
+LINE y= 126 x=  36 w= 208 h= 25 :: 'North America'
+    words: [('North', 36, 126), ('America', 128, 127)]
+LINE y= 127 x= 499 w=  70 h= 24 :: '4.2M'
+    words: [('4.2M', 499, 127)]
+LINE y= 214 x=  36 w=  99 h= 32 :: 'Europe'
+    words: [('Europe', 36, 214)]
+LINE y= 214 x= 501 w=  68 h= 24 :: '3.1M'
+    words: [('3.1M', 501, 214)]
+LINE y= 300 x=  34 w= 159 h= 25 :: 'Asia Pacific'
+    words: [('Asia', 34, 301), ('Pacific', 105, 300)]
+LINE y= 301 x= 501 w=  68 h= 24 :: '2.7M'
+    words: [('2.7M', 501, 301)]
+LINE y= 388 x=  36 w= 193 h= 24 :: 'Latin America'
+    words: [('Latin', 36, 388), ('America', 113, 388)]
+LINE y= 388 x= 503 w=  66 h= 24 :: '1.1M'
+    words: [('1.1M', 503, 388)]
+LINE y= 474 x=  34 w=  74 h= 25 :: 'Total'
+    words: [('Total', 34, 474)]
+LINE y= 475 x= 477 w=  92 h= 24 :: '11.1M'
+    words: [('11.1M', 477, 475)]
+LINE y= 127 x= 714 w=  70 h= 24 :: '4.8M'
+    words: [('4.8M', 714, 127)]
+LINE y= 214 x= 716 w=  68 h= 24 :: '3.4M'
+    words: [('3.4M', 716, 214)]
+LINE y= 301 x= 716 w=  68 h= 24 :: '3.2M'
+    words: [('3.2M', 716, 301)]
+LINE y= 388 x= 718 w=  66 h= 24 :: '1.3M'
+    words: [('1.3M', 718, 388)]
+LINE y= 475 x= 692 w=  92 h= 24 :: '12.7M'
+    words: [('12.7M', 692, 475)]
+LINE y= 127 x= 932 w=  67 h= 24 :: '5.1M'
+    words: [('5.1M', 932, 127)]
+LINE y= 214 x= 931 w=  68 h= 24 :: '3.9M'
+    words: [('3.9M', 931, 214)]
+LINE y= 301 x= 931 w=  68 h= 24 :: '3.8M'
+    words: [('3.8M', 931, 301)]
+LINE y= 388 x= 933 w=  66 h= 24 :: '1.5M'
+    words: [('1.5M', 933, 388)]
+LINE y= 475 x= 908 w=  92 h= 24 :: '14.3M'
+    words: [('14.3M', 908, 475)]
+LINE y= 127 x=1146 w=  68 h= 24 :: '6.3M'
+    words: [('6.3M', 1146, 127)]
+LINE y= 214 x=1145 w=  69 h= 24 :: '4.4M'
+    words: [('4.4M', 1145, 214)]
+LINE y= 301 x=1145 w=  69 h= 24 :: '4.9M'
+    words: [('4.9M', 1145, 301)]
+LINE y= 388 x=1148 w=  66 h= 24 :: '1.8M'
+    words: [('1.8M', 1148, 388)]
+LINE y= 475 x=1123 w=  92 h= 24 :: '17.4M'
+    words: [('17.4M', 1123, 475)]
+LINE y=  41 x=1342 w= 104 h= 23 :: 'FY total'
+    words: [('FY', 1342, 43), ('total', 1382, 41)]
+LINE y= 127 x=1359 w=  86 h= 24 :: '20.4M'
+    words: [('20.4M', 1359, 127)]
+LINE y= 214 x=1361 w=  84 h= 24 :: '14.8M'
+    words: [('14.8M', 1361, 214)]
+LINE y= 301 x=1361 w=  84 h= 24 :: '14.6M'
+    words: [('14.6M', 1361, 301)]
+LINE y= 388 x=1378 w=  67 h= 24 :: '5.7M'
+    words: [('5.7M', 1378, 388)]
+LINE y= 475 x=1352 w=  93 h= 24 :: '55.5M'
+    words: [('55.5M', 1352, 475)]

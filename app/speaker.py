@@ -123,6 +123,9 @@ class SpeakerEmbedder:
     def cosine(a: np.ndarray, b: np.ndarray) -> float:
         return float(np.dot(a, b))
 
+    def close(self) -> None:
+        self.sess = None
+
 
 class SpeakerBook:
     """在线说话人簿。只存质心和句数，不存音频。"""

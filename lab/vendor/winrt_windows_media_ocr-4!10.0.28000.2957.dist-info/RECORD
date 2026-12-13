@@ -1,0 +1,11 @@
+winrt/windows/media/ocr/__init__.py,sha256=i2ZI1-HwRFa8fQxOfV48Dq3lxGgPZyGSPtaRMSiKT94,258
+winrt/windows/media/ocr/__init__.pyi,sha256=4D5ZNQjiLFq2USElCbdlGjOnCXWrM7pcpNM2kT-bSbU,3999
+winrt/windows/media/ocr/__pycache__/__init__.cpython-313.pyc,,
+winrt/windows/media/ocr/_table.pywinrt,sha256=6oEoZB4hwUClrRA4Nbygv8wYMWR-AY7-JG1xgR8san0,16616
+winrt/windows/media/ocr/py.typed,sha256=47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU,0
+winrt_windows_media_ocr-4!10.0.28000.2957.dist-info/INSTALLER,sha256=zuuue4knoyJ-UwPPXg8fezS7VCrXJQrAP7zeNuwvFQg,4
+winrt_windows_media_ocr-4!10.0.28000.2957.dist-info/METADATA,sha256=jT2en2UySQFavToRIGWpJVvkTBQF69mujmTP0MVM7Cc,2080
+winrt_windows_media_ocr-4!10.0.28000.2957.dist-info/RECORD,,
+winrt_windows_media_ocr-4!10.0.28000.2957.dist-info/REQUESTED,sha256=47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU,0
+winrt_windows_media_ocr-4!10.0.28000.2957.dist-info/WHEEL,sha256=W3fkpkm7-wf9vBI5Z-7s0eWkeM-spu78I8Neb98DeEg,87
+winrt_windows_media_ocr-4!10.0.28000.2957.dist-info/licenses/LICENSE,sha256=dyVKOMqPV0fimbzMhqN3zpg6K6Y2OlekwrdfiZTBm8M,1225

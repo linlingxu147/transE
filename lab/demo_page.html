@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>transE Lab · UIA Hover Demo</title>
+<style>
+  :root { --bg:#0f1218; --panel:#171c25; --ink:#e6eaf2; --dim:#9aa3b2; --line:#2a3240; --accent:#e2836a; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.65 "Segoe UI",system-ui,sans-serif; }
+  main { max-width:980px; margin:0 auto; padding:48px 40px 80px; }
+  h1 { font-size:34px; margin:0 0 8px; letter-spacing:-.02em; }
+  h2 { font-size:20px; margin:38px 0 12px; color:var(--accent); }
+  p { margin:0 0 16px; color:#cfd6e2; }
+  .lead { font-size:18px; color:var(--dim); max-width:760px; }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:22px 24px; margin:18px 0; }
+  .grid { display:grid; grid-template-columns:1fr 1fr; gap:16px; }
+  button { background:#242c39; color:var(--ink); border:1px solid #394455; border-radius:9px; padding:10px 16px; font:inherit; cursor:pointer; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#1a0e0b; font-weight:600; }
+  table { width:100%; border-collapse:collapse; margin-top:8px; }
+  th,td { text-align:left; border-bottom:1px solid var(--line); padding:10px 8px; }
+  th { color:var(--dim); font-weight:600; }
+  code { background:#202838; padding:2px 6px; border-radius:5px; color:#f0b7a8; }
+  .badge { display:inline-block; border:1px solid var(--line); color:var(--dim); border-radius:999px; padding:3px 10px; font-size:12px; margin-bottom:18px; }
+  .muted { color:var(--dim); font-size:14px; }
+</style>
+</head>
+<body>
+<main>
+  <div class="badge">transE · lab / UIA text plane</div>
+  <h1>Read the screen without taking a picture.</h1>
+  <p class="lead">This page is a test surface for the hover translation prototype. The text you are reading is exposed through Windows UI Automation, so the prototype can translate it without OCR, without a screenshot, and without touching the page.</p>
+
+  <h2>Why a text plane</h2>
+  <div class="card">
+    <p>Screen translation has always started with pixels. But most of the words we read on a desktop already exist as text inside the application. Browsers, editors, chat clients, and office documents publish an accessibility tree. We can read that tree directly.</p>
+    <p>The result is a different interaction: hover any sentence and the translation arrives in a few milliseconds, at the exact cursor position, with no freeze, no region selection, and no visual residue left on the screen.</p>
+  </div>
+
+  <h2>Interaction sketch</h2>
+  <div class="grid">
+    <div class="card">
+      <p><strong>Hover.</strong> Rest the pointer on a paragraph for 250 milliseconds. A small card appears with the translation and the source language.</p>
+      <p class="muted">No click. No hotkey. No capture.</p>
+    </div>
+    <div class="card">
+      <p><strong>Ask.</strong> Press the hotkey on the same paragraph to summarize it, explain a chart, or turn a table into Markdown.</p>
+      <p class="muted">The same text node becomes the context for a local model.</p>
+    </div>
+  </div>
+
+  <h2>A table worth extracting</h2>
+  <div class="card">
+    <table>
+      <thead><tr><th>Engine</th><th>Latency</th><th>Where it works</th></tr></thead>
+      <tbody>
+        <tr><td>UI Automation</td><td>1–3 ms</td><td>Native controls, browsers, Electron, Office</td></tr>
+        <tr><td>Windows OCR</td><td>80–200 ms</td><td>Any visible pixels, including games and video</td></tr>
+        <tr><td>RapidOCR</td><td>180–400 ms</td><td>Dense or stylized text, offline</td></tr>
+      </tbody>
+    </table>
+    <p class="muted">The numbers above are placeholders until the benchmark writes the measured values here.</p>
+  </div>
+
+  <h2>Try the controls</h2>
+  <div class="card">
+    <p>Hover over this button label: <button class="primary" id="translate">Translate selection</button></p>
+    <p>Or this quieter one: <button id="explain">Explain this screen</button></p>
+    <p class="muted">A good text plane should return the button caption, not the entire document.</p>
+  </div>
+
+  <h2>A longer paragraph for range lookup</h2>
+  <p>Suppose you are reading a support article in a language you do not speak. The paragraph is long enough that translating the whole page would be disruptive, but translating the sentence under your cursor is exactly enough. The card should stay out of the way, disappear when you move on, and never steal keyboard focus from the page you are reading.</p>
+  <p>This is the difference between a screenshot tool and a reading layer. The screenshot tool asks you to stop, select, wait, and look at a separate window. The reading layer stays invisible until the moment you need it.</p>
+</main>
+</body>
+</html>

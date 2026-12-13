@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import ctypes
+import inspect
 import threading
 import time
 
@@ -41,8 +42,35 @@ VK_F8 = 0x77
 _user32 = ctypes.WinDLL("user32", use_last_error=True)
 
 
+def _accepts_source(eng) -> bool:
+    """引擎的 translate() 收不收 source= 关键字参数。
+
+    以前靠 `except TypeError` 探测：引擎内部真正的 TypeError（参数写错、
+    拿到 None）会被当成"不支持该参数"，同一句再翻一遍——慢一倍，还把真
+    bug 吞掉。拿不到签名（C 扩展/包装对象）时按老行为返回 True。
+    """
+    try:
+        params = inspect.signature(eng.translate).parameters
+    except (TypeError, ValueError):
+        return True
+    if "source" in params:
+        return True
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 def _key_down(vk: int) -> bool:
     return bool(_user32.GetAsyncKeyState(vk) & 0x8000)
+
+
+def _release(engine) -> None:
+    """换模型/退出时把旧引擎放掉：Whisper 一份几百 MB，声纹一份几十 MB，
+    不释放就会和新的同时驻留。"""
+    if engine is None:
+        return
+    try:
+        engine.close()
+    except Exception:
+        pass
 
 
 class VoiceService(QObject):
@@ -74,6 +102,8 @@ class VoiceService(QObject):
         self._holding = False
         self._state = "idle"
         self._last_skip = 0.0
+        self._drop_seen: dict[str, int] = {}
+        self._last_drop = 0.0
 
     # ---------------- 生命周期 ----------------
     def _set_state(self, name: str) -> None:
@@ -116,6 +146,10 @@ class VoiceService(QObject):
                     except Exception:
                         pass
             self._engines.clear()
+            _release(self._asr)
+            self._asr, self._asr_key = None, None
+            _release(self._spk)
+            self._spk, self._spk_key = None, ""
 
     # ---------------- 配置读取 ----------------
     def _direction(self) -> tuple[str, str]:
@@ -159,8 +193,9 @@ class VoiceService(QObject):
         t0 = time.perf_counter()
         eng = AsrEngine(spec, device=dev)
         ms = (time.perf_counter() - t0) * 1000
-        self._asr = eng
+        old, self._asr = self._asr, eng
         self._asr_key = key
+        _release(old)
         where = "GPU" if eng.backend == "cuda" else "CPU"
         self.asr_ready.emit(f"{spec.name.replace(' · 语音识别', '')} · {where}", ms)
         return eng
@@ -176,12 +211,14 @@ class VoiceService(QObject):
         if spec is None or spec.kind != "spk" or not spec.installed:
             return None
         try:
-            self._spk = SpeakerEmbedder(spec.dir / "campplus.onnx")
-            self._spk_key = mid
-            return self._spk
+            eng = SpeakerEmbedder(spec.dir / "campplus.onnx")
         except Exception as exc:
             self.notice.emit(f"声纹模型加载失败，将不区分说话人：{exc}")
             return None
+        old, self._spk = self._spk, eng
+        self._spk_key = mid
+        _release(old)
+        return eng
 
     # ---------------- 说话人 ----------------
     def speaker_state(self) -> list[dict]:
@@ -284,11 +321,24 @@ class VoiceService(QObject):
         self._set_state("listening")
         ptt = bool(self.cfg.get("voice_ptt"))
         tick = 0
+        self._drop_seen = {}        # 每轮新开的采集器，计数从 0 起
         try:
             while not self._stop.is_set():
                 got = False
                 for item in sources_rt:
                     frames = item["cap"].drain(48)
+                    # 队列满会丢最旧的帧：识别/翻译占住本线程时必然发生。丢了
+                    # 不说，用户只会看到"话被吞了一半"，只能猜是模型不行。
+                    # 限流 6 秒一次，且只在真的上报时推进基线。
+                    dropped = int(getattr(item["cap"], "dropped", 0) or 0)
+                    if (dropped > self._drop_seen.get(item["name"], 0)
+                            and time.monotonic() - self._last_drop > 6.0):
+                        self._drop_seen[item["name"]] = dropped
+                        self._last_drop = time.monotonic()
+                        self.notice.emit(
+                            f"{SOURCE_LABELS.get(item['name'], item['name'])}已丢 "
+                            f"{dropped} 帧：识别跟不上时会缺字，"
+                            "可换更小的语音模型或只听一路音源")
                     if not frames:
                         continue
                     got = True
@@ -399,14 +449,11 @@ class VoiceService(QObject):
         out = ""
         if eng is not None:
             try:
-                got = eng.translate([text], tgt, source=src)
-                out = (got[0] if got else "").strip()
-            except TypeError:
-                try:
+                if _accepts_source(eng):
+                    got = eng.translate([text], tgt, source=src)
+                else:
                     got = eng.translate([text], tgt)
-                    out = (got[0] if got else "").strip()
-                except Exception as exc:
-                    self.error.emit(f"翻译失败：{exc}")
+                out = (got[0] if got else "").strip()
             except Exception as exc:
                 self.error.emit(f"翻译失败：{exc}")
 
@@ -498,10 +545,18 @@ class VoiceService(QObject):
                 hwnd = int(raw)
             except (TypeError, ValueError):
                 hwnd = None
+        expect_pid = None
+        raw_pid = self.cfg.get("voice_type_window_pid")
+        if raw_pid not in (None, ""):
+            try:
+                expect_pid = int(raw_pid)
+            except (TypeError, ValueError):
+                expect_pid = None
         mode = self.cfg.get("voice_type_mode", "type")
         enter = bool(self.cfg.get("voice_type_enter", True))
         # 打字间隔：快=2ms，稳=8ms。游戏输入框对同帧连发敏感，默认稳。
         delay = 0.002 if self.cfg.get("voice_type_speed") == "fast" else 0.008
-        ok, msg = typer.deliver(text, mode=mode, enter=enter, hwnd=hwnd, delay=delay)
+        ok, msg = typer.deliver(text, mode=mode, enter=enter, hwnd=hwnd, delay=delay,
+                                expect_pid=expect_pid)
         if not ok:
             self.error.emit(f"键盘输出失败：{msg}")

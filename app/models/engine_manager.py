@@ -9,7 +9,7 @@ import threading
 
 from PySide6.QtCore import QObject, Signal
 
-from .registry import ModelSpec, by_id, for_pair, installed_nmt
+from .registry import ModelSpec, by_id, for_pair
 
 
 class EngineManager(QObject):
@@ -97,7 +97,14 @@ class EngineManager(QObject):
                     self.failed.emit(f"{spec.name} 加载失败：{type(exc).__name__}: {exc}")
                 return
             if gen != self._gen:
-                return  # 用户已经切到别的模型，丢弃
+                # 用户已经切到别的模型，这条引擎没人接手：GGUF 是子进程，
+                # 不关就成孤儿（常驻 1.5GB 显存/内存）
+                if hasattr(eng, "close"):
+                    try:
+                        eng.close()
+                    except Exception:
+                        pass
+                return
             with self._lock:
                 self._engine = eng
                 self._spec = spec

@@ -13,7 +13,9 @@ TOKEN_PATTERNS = [
     r"\{[^{}\n]{0,48}\}",                    # {0} {playerName} {Var[1]}
     r"%(?:\d+\$)?[-+ 0#]*\d*(?:\.\d+)?[sdiflxXeg@]",  # printf（全非捕获组，否则 findall 只回传分组）
     r"</?[A-Za-z][A-Za-z0-9:_-]{0,24}(?:[=\s][^<>\n]{0,40})?/?>",  # <color=#fff> <b> </i>
-    r"\[/?[A-Za-z_][A-Za-z0-9_ =:,.]{0,48}\]",     # [b] [name] [wave]
+    r"(?<!\[)\[/?[A-Za-z_][A-Za-z0-9_ =:,.]{0,48}\]",  # [b] [name] [wave]
+    # 前面多一个 `[` 说明是 Ren'Py 的字面量转义（`[[JAMMED B]` 表示文本
+    # "[JAMMED B]"），不是插值变量，不能当占位符比对。
     r"\\[nrt\"'\\0]",                         # 转义序列
     r"&[A-Za-z#][A-Za-z0-9]{0,7};",           # HTML 实体
     r"\$\{[^{}\n]{0,48}\}",                   # ${var}
@@ -32,6 +34,9 @@ ASCII_LETTER = re.compile(r"[A-Za-z]")
 _INTERNAL = re.compile(r"[\x00-\x1f\x7f\x85\u2028\u2029]")
 PRINTF_PCT = re.compile(r"%(?![sdiflxXeg@]|\d+\$)")   # 疑似被吞掉的格式化符
 DEGENERATE = re.compile(r"(.{1,6}?)\1{3,}")           # 同一片段连续重复 4 次以上
+# 成对标签，用来比"标签里的可见文字翻了没"
+_TAG_PAIR = re.compile(
+    r"<([a-zA-Z][\w:-]*)(?:\s*=[^<>]*|\s[^<>]*)?>(.*?)</\1\s*>", re.S)
 
 # 目标语言 → 该语言应有的文字。check() 的语种合理性按它判断，
 # 不能默认“目标一定是中文”，否则俄/日/韩译文全是误报。
@@ -108,7 +113,10 @@ def is_translatable(s: str) -> bool:
     t = s.strip()
     if len(t) < 2:
         return False
-    if not (ASCII_LETTER.search(t) or CJK.search(t)):
+    # 日文的假名、韩文、西里尔都不在 CJK 区里：只看汉字会把
+    # なつまじょ! / はじめる / つづきから 这类纯假名菜单项判成"不用翻"。
+    if not (ASCII_LETTER.search(t) or CJK.search(t) or KANA.search(t)
+            or HANGUL.search(t) or CYRILLIC.search(t)):
         return False
     if t.startswith(("http://", "https://", "res://", "file://")):
         return False
@@ -122,6 +130,24 @@ def is_translatable(s: str) -> bool:
         if t.isupper() or re.search(r"\d", t):
             return False
     return True
+
+
+def _tag_inner_untouched(src: str, dst: str, target: str) -> list[str]:
+    """找出"标签保住了、但标签里的可见词原样没翻"的片段。
+
+    典型来源是遮罩翻译：`<color=#ff0000>Burns</color>` 遮成
+    `{{t0}}Burns{{t1}}` 之后，小模型偶尔会跳过单词直接翻整句，拼回去就剩
+    一个英文词夹在彩色字里。占位符多重集是干净的、长度也正常，只有这条能抓。
+    只报"与原文完全相同"的片段，品牌名这类本来就该保持原文的不会被误伤。
+    """
+    if target in LATIN_TARGETS:
+        return []
+    a = [m.group(2).strip() for m in _TAG_PAIR.finditer(src)]
+    b = [m.group(2).strip() for m in _TAG_PAIR.finditer(dst)]
+    if len(a) != len(b):
+        return []            # 结构都变了，占位符检查已经会拒
+    return [x for x, y in zip(a, b)
+            if x and x == y and ASCII_LETTER.search(x)]
 
 
 def check(src: str, dst: str, max_len: int | None = None,
@@ -149,12 +175,16 @@ def check(src: str, dst: str, max_len: int | None = None,
     # 2) 首尾空白与换行数
     ls, ts, ns = shape(src)
     ld, td, nd = shape(dst)
-    if ls and not ld:
-        issues.append("丢失前导空白")
-        severity = max(severity, "review", key=_rank)
-    if ts and not td:
-        issues.append("丢失尾随空白")
-        severity = max(severity, "review", key=_rank)
+    # 中文/日文/韩文不用词间空格，源串的首尾空格多是排版残留。实测 Ren'Py
+    # 的 1.1 万条里 5,969 条被这条判成 review，全是误报——目标语言是 CJK 时不查。
+    cjk_target = (target or "").lower().startswith(("zh", "ja", "ko"))
+    if not cjk_target:
+        if ls and not ld:
+            issues.append("丢失前导空白")
+            severity = max(severity, "review", key=_rank)
+        if ts and not td:
+            issues.append("丢失尾随空白")
+            severity = max(severity, "review", key=_rank)
     if ns != nd and ns > 0:
         issues.append(f"换行数变化 {ns}→{nd}")
         severity = max(severity, "review", key=_rank)
@@ -181,6 +211,12 @@ def check(src: str, dst: str, max_len: int | None = None,
     # 5) 长度合理性：超过原文 4 倍基本是跑飞了
     if ASCII_LETTER.search(src) and len(dst) > max(12, len(src) * 4):
         issues.append(f"译文异常膨胀 {len(src)}→{len(dst)}")
+        severity = max(severity, "review", key=_rank)
+
+    # 6) 标签内残留原文：<color=#f00>Burns</color> 里那个 Burns
+    stuck = _tag_inner_untouched(src, dst, target)
+    if stuck:
+        issues.append("标签内文字未翻译：" + "、".join(f"{s!r}" for s in stuck[:3]))
         severity = max(severity, "review", key=_rank)
 
     return Verdict(severity == "ok", issues, severity)

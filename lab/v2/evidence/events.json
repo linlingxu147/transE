@@ -1,0 +1,54 @@
+{
+  "machine": "Win11 x64 / RTX5060 Laptop / DPR1.5",
+  "steps": {
+    "wm_settext": {
+      "text_changed_ms": 6.41,
+      "events": [
+        "TextChanged"
+      ]
+    },
+    "typing": {
+      "method": "WM_CHAR",
+      "chars": 11,
+      "text_changed_events": 11,
+      "first_ms": 7.43,
+      "median_ms": 6.07,
+      "max_ms": 7.43
+    },
+    "menu_open": {
+      "menu_opened_ms": 24.77,
+      "events": [
+        "FocusChanged",
+        "FocusChanged",
+        "FocusChanged",
+        "MenuOpened",
+        "FocusChanged",
+        "FocusChanged",
+        "FocusChanged",
+        "StructureChanged",
+        "StructureChanged",
+        "StructureChanged"
+      ]
+    },
+    "window_open": {
+      "window_opened_ms": 310.14,
+      "title": "无标题 - Notepad"
+    },
+    "focus_switch": {
+      "focus_changed_ms": null
+    },
+    "idle": {
+      "seconds": 4.0,
+      "cpu_seconds": 0.0,
+      "cpu_pct": 0.0,
+      "stray_events": 0
+    },
+    "pull_baseline": {
+      "findall_elements": 58,
+      "findall_ms": 47.42,
+      "textrange_get_ms": 0.09,
+      "text_len": 0
+    }
+  },
+  "total_events_observed": 0
+}

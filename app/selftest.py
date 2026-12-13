@@ -120,7 +120,7 @@ def main() -> int:
     # 5. 翻译 + 缓存
     _hr("[5] 翻译与缓存")
     try:
-        from .translate import DictTranslator, TranslateService, TranslationCache
+        from .translate import TranslateService, TranslationCache
         cache = TranslationCache(DATA / "selftest_cache.db")
         svc = TranslateService(cache, primary=None)
         src = ["Open Settings", "Graphics Quality: High", "Press any key to continue",
@@ -132,7 +132,7 @@ def main() -> int:
         for s, t in zip(src, out1):
             print(f"  {s!r}  →  {t!r}")
         t0 = time.perf_counter()
-        out2 = svc.translate(src, "zh")
+        svc.translate(src, "zh")
         dt2 = (time.perf_counter() - t0) * 1000
         print(f"再次翻译 {dt2:.3f}ms 引擎={svc.last_engine} 命中率={cache.hit_rate:.0%}")
         if dt2 > dt1:

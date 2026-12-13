@@ -99,6 +99,19 @@ def loopback_available() -> bool:
         return False
 
 
+def _drain_queue(q: queue.Queue) -> None:
+    """把队列里上一轮的残留帧倒掉。
+
+    停止前队列里可能积着几秒旧音频（Loopback 300 帧 / Mic 200 帧），重启后
+    不清就会被断句器当成"刚说的话"，识别出一段幽灵字幕。
+    """
+    while True:
+        try:
+            q.get_nowait()
+        except queue.Empty:
+            return
+
+
 class LoopbackCapture:
     """录「电脑正在放的声音」（WASAPI 回环），用来听队友的语音。
 
@@ -155,8 +168,12 @@ class LoopbackCapture:
                     except queue.Full:
                         self.dropped += 1
                         try:
-                            self._q.get_nowait()
+                            self._q.get_nowait()       # 丢最旧
                         except queue.Empty:
+                            continue
+                        try:
+                            self._q.put_nowait(fr)     # 新的必须进去
+                        except queue.Full:
                             pass
         except Exception as exc:
             self.error = f"{type(exc).__name__}: {exc}"
@@ -170,7 +187,12 @@ class LoopbackCapture:
 
     def start(self) -> None:
         import soundcard  # noqa: F401  缺依赖时在这里报，交给上层提示
+        old = self._thread
+        if old is not None and old.is_alive():
+            # 叠第二个泵会抢同一个回环设备，老泵退出时还会把新 recorder 关掉
+            raise RuntimeError("上一路系统声音采集还在收尾，请稍后再试")
         self._stop.clear()
+        _drain_queue(self._q)
         self._thread = threading.Thread(target=self._pump, name="loopback", daemon=True)
         self._thread.start()
         # 等第一块数据，确认真的开了；打不开就把错误抛回调用方
@@ -195,7 +217,10 @@ class LoopbackCapture:
         t = self._thread
         if t is not None and t.is_alive():
             t.join(timeout=1.5)
-        self._thread = None
+        # 没退干净的泵留着句柄：它可能正卡在 record() 里，丢掉句柄就再也等
+        # 不到它，下一次 start() 还会叠出第二个泵。
+        if t is None or not t.is_alive():
+            self._thread = None
 
 
 class _Resampler:
@@ -295,6 +320,7 @@ class MicCapture:
         self._resampler = None
         self.rate = SAMPLE_RATE
         errors: list[str] = []
+        _drain_queue(self._q)
 
         # 候选：指定设备优先；没指定就先系统默认，再按枚举顺序找能开的
         cands: list[int | None] = []
@@ -491,7 +517,6 @@ def speech_like(seg: np.ndarray, sr: int = SAMPLE_RATE) -> bool:
     frames = seg[: len(seg) // FRAME * FRAME].reshape(-1, FRAME)
     if frames.shape[0] < 4:
         return False
-    n = np.arange(FRAME)
     window = np.hanning(FRAME).astype(np.float32)
     win = frames * window[None, :]
     power = np.abs(np.fft.rfft(win, axis=1)) ** 2

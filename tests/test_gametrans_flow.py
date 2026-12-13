@@ -130,7 +130,9 @@ class TestPlaceholdersAndSpecialChars(unittest.TestCase):
             after = json.loads((game / "data" / "strings.json").read_text(encoding="utf-8"))
             for a, b in zip(payload["dialog"], after["dialog"]):
                 self.assertTrue(b.startswith("译:"), b)
-                self.assertIn(a.replace("\n", ""), b.replace("\n", ""))
+                # 标签内文字是第二遍单独翻的，假翻译器也会给它加前缀，
+                # 所以比对前把前缀去掉——这条测的是特殊字符有没有活下来。
+                self.assertIn(a.replace("\n", ""), b.replace("\n", "").replace("译:", ""))
             self.assertEqual(proj.restore(), 1)
             self.assertEqual((game / "data" / "strings.json").read_bytes(), before)
         finally:
@@ -614,6 +616,540 @@ class TestGamePageUi(unittest.TestCase):
             elapsed = time.perf_counter() - t0
             self.assertLess(elapsed, 5.0, f"表格填充耗时 {elapsed:.2f}s")
             self.assertEqual(page.table.rowCount(), 2000)
+        finally:
+            tmp.cleanup()
+
+
+class TestLocalBackendPrompt(unittest.TestCase):
+    """本地后端的 system 必须是"实测最优"那一版，不是照抄模型卡。
+
+    三方实测（1.8B-Q4，12 条游戏文本）：
+      A 实时链路 system（"Output exactly one line per input line…"）→ 能用，
+        但 `fast travel` 译成"快速移动"、`Boss` 掉大小写；
+      B 自造本地化 system + 术语块                                       → 最好
+      C 官方单条模板放 user 侧 → 模型把指令照抄回来（12 行输出全是提示词），3.3s
+      E 官方措辞放 system      → `Back` 直接不翻
+    所以 B 的四个要素（角色 / 占位符 / 空格 / 逐行）少一个都可能退化。
+    """
+
+    def test_system_keeps_the_four_measured_requirements(self):
+        from tools.gametrans.translator import _local_system_prompt
+        p = _local_system_prompt("en", "zh")
+        self.assertIn("游戏本地化", p)                  # 角色，去掉会被当续写
+        self.assertIn("占位符", p)                      # 回写格式
+        self.assertIn("不要在中英文或数字之间插入多余空格", p)
+        self.assertIn("输入几行就输出几行", p)           # 位置对齐
+
+    def test_system_uses_full_language_name(self):
+        from tools.gametrans.translator import _local_system_prompt
+        self.assertIn("译成英文", _local_system_prompt("zh", "en"))
+        self.assertIn("译成日文", _local_system_prompt("en", "ja"))
+
+    def test_glossary_uses_official_terminology_wording(self):
+        from tools.gametrans.translator import _local_system_prompt
+        p = _local_system_prompt("en", "zh", {"Aggro": "仇恨值", "Rune": "符文"})
+        self.assertIn("参考下面的翻译", p)
+        self.assertIn("Aggro 翻译成 仇恨值", p)
+        self.assertIn("Rune 翻译成 符文", p)
+
+    def test_glossary_block_absent_when_empty(self):
+        from tools.gametrans.translator import _local_system_prompt
+        self.assertNotIn("参考下面的翻译", _local_system_prompt("en", "zh"))
+
+    def test_local_backend_passes_system_prompt_to_gguf_engine(self):
+        from tools.gametrans.translator import LocalTranslator
+        spec = mock.Mock(id="hymt3-1.8b-q4", runtime="llama_server",
+                         installed=True, name="Hy-MT3 1.8B")
+        engine = mock.Mock()
+        engine.translate.return_value = ["译文"]
+        with mock.patch("app.models.by_id", return_value=spec), \
+             mock.patch("app.models.installed_nmt", return_value=[]), \
+             mock.patch("app.models.load_local", return_value=engine) as load:
+            tr = LocalTranslator("hymt3-1.8b-q4")
+        self.assertIn("system_prompt", load.call_args.kwargs)
+        self.assertIn("游戏本地化", load.call_args.kwargs["system_prompt"])
+        self.assertEqual(tr.translate_batch(["Start Game"]), ["译文"])
+
+    def test_glossary_reaches_the_engine_prompt(self):
+        """词表后置塞进来（抽词之后才有内容），要能触发提示词重拼。"""
+        from tools.gametrans.translator import LocalTranslator
+        spec = mock.Mock(id="hymt3-1.8b-q4", runtime="llama_server",
+                         installed=True, name="Hy-MT3 1.8B")
+        engine = mock.Mock()
+        engine.translate.return_value = ["译文"]
+        engine.system_prompt = ""
+        with mock.patch("app.models.by_id", return_value=spec), \
+             mock.patch("app.models.installed_nmt", return_value=[]), \
+             mock.patch("app.models.load_local", return_value=engine):
+            tr = LocalTranslator("hymt3-1.8b-q4")
+            tr.glossary = {"Aggro": "仇恨值"}
+            tr.translate_batch(["Aggro reset"])
+        self.assertIn("Aggro 翻译成 仇恨值", engine.system_prompt)
+
+    def test_onnx_backend_never_gets_a_prompt(self):
+        """OPUS-MT 这类 NMT 没有 prompt 概念，硬传会直接抛错。"""
+        from tools.gametrans.translator import LocalTranslator
+        spec = mock.Mock(id="opus-mt-en-zh-int8", runtime="marian_onnx",
+                         installed=True, name="OPUS-MT")
+        engine = mock.Mock()
+        engine.translate.return_value = ["译文"]
+        with mock.patch("app.models.by_id", return_value=spec), \
+             mock.patch("app.models.installed_nmt", return_value=[]), \
+             mock.patch("app.models.load_local", return_value=engine) as load:
+            tr = LocalTranslator("opus-mt-en-zh-int8")
+        self.assertEqual(load.call_args.kwargs, {})
+        tr.translate_batch(["Start Game"], source="en")
+        self.assertFalse(isinstance(getattr(engine, "system_prompt", None), str)
+                         and "游戏" in engine.system_prompt)
+
+
+class _FakeModel:
+    """假模型：保留 {{tN}}、只替换映射里的词，模拟"正确的模型行为"。"""
+
+    name = "fake"
+    batch_size = 8
+
+    def __init__(self, mapping=None, fixed=None):
+        self.calls: list[tuple[list[str], str, str]] = []
+        self.mapping = mapping or {}
+        self.fixed = fixed
+
+    def translate_batch(self, texts, target="zh", source="en"):
+        self.calls.append((list(texts), target, source))
+        if self.fixed is not None:
+            return [self.fixed for _ in texts]
+        out = []
+        for t in texts:
+            for k, v in self.mapping.items():
+                t = t.replace(k, v)
+            out.append(t)
+        return out
+
+    def describe(self):
+        return "fake"
+
+
+class TestRichTextMasking(unittest.TestCase):
+    """富文本标签靠遮罩进出，不靠提示词。
+
+    实测让模型直接看标签，1.8B 会把 `<color=#ff0000>Burns</color>` 改写成
+    `{Burns}`（回写即毁文本），或者标签保住但里面的单词不翻。
+    """
+
+    def test_round_trip_keeps_tags_and_order(self):
+        from tools.gametrans.markup import mask_spans, unmask_spans
+        for src in ("<color=#ff0000>Burns</color> all enemies",
+                    "Press <b>[E]</b> to open the <i>Journal</i>",
+                    "[b]Fire Scroll[/b] - deals {0} damage",
+                    "<br/><#FF0000>Danger</>", '<a href="x">link</a>',
+                    "<b><i>Nested</i></b> x"):
+            masked, spans = mask_spans(src)
+            self.assertNotIn("<", masked.replace("{{", ""), masked)
+            self.assertEqual(unmask_spans(masked, spans), src, src)
+
+    def test_prose_angle_brackets_are_not_tags(self):
+        from tools.gametrans.markup import mask_spans
+        for src in ("a < b and 3 < 5", "if x<y and y>z", "no tags here"):
+            self.assertEqual(mask_spans(src), (src, []), src)
+
+    def test_unmask_rejects_broken_output(self):
+        from tools.gametrans.markup import unmask_spans
+        spans = [("tag", "<b>"), ("inner", "Hi"), ("tag", "</b>")]
+        self.assertIsNone(unmask_spans("只说了一个 {{s0}}", spans))
+        self.assertIsNone(unmask_spans("{{s0}}{{s1}}{{s2}}x{{s9}}", spans))
+
+    def test_inner_text_is_separated_and_symbols_skipped(self):
+        from tools.gametrans.markup import inner_texts, mask_spans
+        _m, spans = mask_spans("Press <b>[E]</b> to open the <i>Journal</i>")
+        self.assertEqual(inner_texts(spans), ["Journal"])
+
+    def test_translator_sees_placeholders_not_tags(self):
+        """送进模型的是 {{tN}}，还原后标签逐个归位。"""
+        tmp, game, work = scenario(seed=False)
+        try:
+            (game / "data").mkdir(parents=True)
+            (game / "data" / "s.txt").write_text(
+                "<color=#ff0000>Burns</color> all enemies\n", encoding="utf-8")
+            proj = Project(game, work)
+            proj.extract()
+            tr = _FakeModel({"Burns": "灼烧"})
+            proj.translate(tr)
+            payload = tr.calls[0][0]
+            self.assertTrue(any("{{s0}}" in p for p in payload), payload)
+            self.assertFalse(any("<color" in p for p in payload), payload)
+            dst = next(iter(proj.translations().values()))["dst"]
+            # 标签位置由槽位保证，内文走第二遍单独翻
+            self.assertEqual(dst, "<color=#ff0000>灼烧</color> all enemies")
+        finally:
+            tmp.cleanup()
+
+    def test_tag_inner_left_untranslated_is_reviewed(self):
+        from tools.gametrans.guard import check
+        v = check("<color=#ff0000>Burns</color> all enemies for {0} damage.",
+                  "<color=#ff0000>Burns</color>所有敌人，造成{0}伤害。", target="zh")
+        self.assertEqual(v.severity, "review")
+        self.assertTrue(any("标签内文字未翻译" in i for i in v.issues), v.issues)
+        ok = check("<color=#ff0000>Burns</color> all enemies.",
+                   "<color=#ff0000>灼烧</color>所有敌人。", target="zh")
+        self.assertEqual(ok.severity, "ok")
+
+    def test_lost_tags_fall_through_to_reject(self):
+        """模型把标签整段丢掉时，别退回原文把问题藏起来，必须报 reject。"""
+        from tools.gametrans.project import Project as P
+        tmp, game, work = scenario(seed=False)
+        try:
+            (game / "data").mkdir(parents=True)
+            (game / "data" / "s.txt").write_text(
+                "Gold: {0} <b>Hi</b>\n", encoding="utf-8")
+            proj = P(game, work)
+            proj.extract()
+            proj.translate(_FakeModel(fixed="金币"))   # 标签整段消失
+            uid = next(iter(proj.translations()))
+            self.assertEqual(proj.translations()[uid]["severity"], "reject")
+        finally:
+            tmp.cleanup()
+
+
+class _CtxModel:
+    """记录每次调用时的上下文，返回带前缀的译文。"""
+
+    name = "ctx"
+    batch_size = 8
+
+    def __init__(self):
+        self.calls: list[list[str]] = []
+        self.contexts: list[str] = []
+        self.current = ""
+
+    def set_context(self, context: str = ""):
+        self.current = context or ""
+        self.contexts.append(self.current)
+
+    def set_siblings(self, siblings: list[str]):
+        self.siblings = list(siblings or [])
+
+    def translate_batch(self, texts, target="zh", source="en"):
+        self.calls.append(list(texts))
+        # 把当前上下文写进译文，才能验证"两条各自成条"而不是被合并
+        return [f"{self.current}|{t}" for t in texts]
+
+    def describe(self):
+        return "ctx"
+
+
+class TestContextHints(unittest.TestCase):
+    """同一个词在不同文件位置要译成不同意思。
+
+    实测：只给 `settings/video` 这种两层路径，7B 仍把角色的 back 译成"返回"；
+    带上文件名和完整 key 之后才分出"返回/背部"、"火焰/开火"。
+    """
+
+    def test_same_source_different_location_is_translated_separately(self):
+        tmp, game, work = scenario(seed=False)
+        try:
+            (game / "data").mkdir(parents=True)
+            (game / "data" / "ui.json").write_text(
+                json.dumps({"settings": {"video": {"back": "Back"}}}), encoding="utf-8")
+            (game / "data" / "character.json").write_text(
+                json.dumps({"body": {"parts": {"back": "Back"}}}), encoding="utf-8")
+            proj = Project(game, work)
+            proj.extract()
+            tr = _CtxModel()
+            proj.translate(tr)
+            # 同一句 "Back" 出现两次 → 必须走两条独立请求，各带各的位置
+            self.assertEqual(len(tr.calls), 2, tr.calls)
+            self.assertEqual([len(c) for c in tr.calls], [1, 1])
+            joined = " ".join(tr.contexts)
+            self.assertIn("character", joined)
+            self.assertIn("ui_settings" if "ui_settings" in joined else "ui", joined)
+            dsts = {r["dst"] for r in proj.translations().values()}
+            self.assertEqual(len(dsts), 2, dsts)     # 两条各有自己的译文
+        finally:
+            tmp.cleanup()
+
+    def test_line_number_path_falls_back_to_file_name(self):
+        from types import SimpleNamespace
+        tmp, game, work = scenario(seed=False)
+        try:
+            proj = Project(game, work)
+            u = SimpleNamespace(file="data/strings.txt", path="line 7", context="line 7")
+            self.assertEqual(proj._context_hint(u), "data/strings.txt")
+        finally:
+            tmp.cleanup()
+
+    def test_context_reaches_the_engine_prompt(self):
+        from tools.gametrans.translator import LocalTranslator
+        spec = mock.Mock(id="hymt3-7b-q4", runtime="llama_server",
+                         installed=True, name="Hy-MT3 7B")
+        engine = mock.Mock()
+        engine.translate.return_value = ["译文"]
+        engine.system_prompt = ""
+        with mock.patch("app.models.by_id", return_value=spec), \
+             mock.patch("app.models.installed_nmt", return_value=[]), \
+             mock.patch("app.models.load_local", return_value=engine):
+            tr = LocalTranslator("hymt3-7b-q4")
+        tr.set_context("data/character.json character.body.parts.back")
+        tr.translate_batch(["Back"], target="zh", source="en")
+        self.assertIn("data/character.json", engine.system_prompt)
+        self.assertIn("游戏文件位置", engine.system_prompt)
+
+
+class TestConsistency(unittest.TestCase):
+    """译文一致性：同文不同译 + 术语未落实。
+
+    按 (原文, 位置) 分开翻译之后，同一个词在不同位置得到不同译法可能是对的
+    （返回/背部），所以只报给人看、不判错；真正判错的是"术语表给了译名却没用"。
+    """
+
+    def _units(self):
+        from types import SimpleNamespace as NS
+        return {
+            "a": NS(file="ui.json", path="settings.back", context="settings"),
+            "b": NS(file="char.json", path="body.back", context="body"),
+            "c": NS(file="ui.json", path="settings.back2", context="settings"),
+        }
+
+    def test_same_source_different_dst_is_reported(self):
+        from tools.gametrans.project import consistency_report
+        recs = {"a": {"src": "Back", "dst": "返回"},
+                "b": {"src": "Back", "dst": "背部"},
+                "c": {"src": "Back", "dst": "返回"}}
+        r = consistency_report(recs, self._units(), {})
+        self.assertEqual(len(r["variants"]), 1)
+        self.assertEqual({i["dst"] for i in r["variants"][0]["items"]},
+                         {"返回", "背部"})
+
+    def test_punctuation_only_difference_is_not_a_variant(self):
+        from tools.gametrans.project import consistency_report
+        recs = {"a": {"src": "Back", "dst": "返回"},
+                "c": {"src": "Back", "dst": " 返回。"}}
+        self.assertEqual(consistency_report(recs, self._units(), {})["variants"], [])
+
+    def test_glossary_drift_detected_and_not_when_applied(self):
+        from tools.gametrans.project import consistency_report
+        bad = {"c": {"src": "Fire damage", "dst": "伤害"}}
+        self.assertEqual(len(consistency_report(bad, self._units(), {"Fire": "火焰"})["drift"]), 1)
+        good = {"c": {"src": "Fire damage", "dst": "火焰伤害"}}
+        self.assertEqual(consistency_report(good, self._units(), {"Fire": "火焰"})["drift"], [])
+
+    def test_term_boundary_prevents_false_positive(self):
+        from tools.gametrans.project import consistency_report
+        # Firefly 里含 Fire，但不是那个术语
+        recs = {"c": {"src": "Firefly", "dst": "萤火虫"}}
+        self.assertEqual(consistency_report(recs, self._units(), {"Fire": "火焰"})["drift"], [])
+
+    def test_report_exposes_consistency_counts(self):
+        tmp, game, work = scenario(seed=False)
+        try:
+            (game / "data").mkdir(parents=True)
+            (game / "data" / "ui.json").write_text(
+                json.dumps({"settings": {"back": "Back", "fire": "Fire"}}),
+                encoding="utf-8")
+            (game / "data" / "char.json").write_text(
+                json.dumps({"body": {"back": "Back"}}), encoding="utf-8")
+            proj = Project(game, work)
+            proj.extract()
+            proj.translate(_FakeModel({"Back": "返回", "Fire": "火"}))
+            r = proj.validate()
+            self.assertIn("same_source_variants", r)
+            self.assertIn("glossary_drift", r)
+        finally:
+            tmp.cleanup()
+
+
+class TestSiblingHints(unittest.TestCase):
+    """同组短文本进 prompt，给多义词消歧。
+
+    实测：`Fire` 与 Water/Earth/Ice 同组 → "火"，与 Fire rate/Reload/Ammo
+    同组 → "射击"；`Back` 与 Chest/Helmet/Gloves 同组 → "背部"。
+    """
+
+    def test_siblings_reach_the_engine_prompt(self):
+        from tools.gametrans.translator import LocalTranslator
+        spec = mock.Mock(id="hymt3-7b-q4", runtime="llama_server",
+                         installed=True, name="Hy-MT3 7B")
+        engine = mock.Mock()
+        engine.translate.return_value = ["译文"]
+        engine.system_prompt = ""
+        with mock.patch("app.models.by_id", return_value=spec), \
+             mock.patch("app.models.installed_nmt", return_value=[]), \
+             mock.patch("app.models.load_local", return_value=engine):
+            tr = LocalTranslator("hymt3-7b-q4")
+        tr.set_siblings(["Water", "Earth", "Ice"])
+        tr.translate_batch(["Fire"], target="zh", source="en")
+        self.assertIn("【同组其他文本】Water、Earth、Ice", engine.system_prompt)
+
+    def test_siblings_cap_at_24(self):
+        from tools.gametrans.translator import LocalTranslator
+        spec = mock.Mock(id="hymt3-7b-q4", runtime="llama_server",
+                         installed=True, name="Hy-MT3 7B")
+        with mock.patch("app.models.by_id", return_value=spec), \
+             mock.patch("app.models.installed_nmt", return_value=[]), \
+             mock.patch("app.models.load_local", return_value=mock.Mock()):
+            tr = LocalTranslator("hymt3-7b-q4")
+        tr.set_siblings([f"item{i}" for i in range(40)])
+        self.assertEqual(len(tr.siblings), 24)
+
+    def test_project_passes_file_siblings(self):
+        tmp, game, work = scenario(seed=False)
+        try:
+            (game / "data").mkdir(parents=True)
+            (game / "data" / "w.json").write_text(
+                json.dumps({"fire": "Fire", "reload": "Reload", "ammo": "Ammo"}),
+                encoding="utf-8")
+            proj = Project(game, work)
+            proj.extract()
+            tr = _CtxModel()
+            tr.siblings_seen = []
+            orig = tr.set_siblings
+            def spy(lst):
+                orig(lst)
+                tr.siblings_seen.append(list(lst))
+            tr.set_siblings = spy
+            proj.translate(tr)
+            self.assertTrue(tr.siblings_seen)
+            self.assertTrue(any("Reload" in s or "Ammo" in s
+                                for s in tr.siblings_seen), tr.siblings_seen)
+        finally:
+            tmp.cleanup()
+
+
+class TestTextureAdapter(unittest.TestCase):
+    """文字画在贴图上的游戏：OCR 抽字 → 翻译 → 擦字重绘 → 再 OCR 验证。"""
+
+    def setUp(self):
+        # 默认把两个视觉模型都关掉，测的是适配器逻辑本身；单测再按需打开。
+        self._p1 = mock.patch("tools.gametrans.adapters.texture._vlm_texts",
+                              return_value=[])
+        self._p2 = mock.patch("tools.gametrans.adapters.texture._qwen_boxes",
+                              return_value=[])
+        self._p1.start()
+        self._p2.start()
+
+    def tearDown(self):
+        self._p1.stop()
+        self._p2.stop()
+
+    def test_qwen_boxes_drive_units_and_paddle_texts_fill_labels(self):
+        """Qwen 的框 + Paddle 的字：框全有，文字用更准的那份。"""
+        from tools.gametrans.adapters.texture import TextureAdapter
+        tmp, game, work = scenario(seed=False)
+        try:
+            src = game / "ui.png"
+            self._image(src)
+            boxes = [{"rect": [20, 20, 180, 30], "text": "SAVE GAME"},
+                     {"rect": [20, 75, 200, 30], "text": "IRON SWORD"}]
+            with mock.patch("tools.gametrans.adapters.texture._qwen_boxes",
+                            return_value=boxes), \
+                 mock.patch("tools.gametrans.adapters.texture._vlm_texts",
+                            return_value=["SAVE GAME", "IRON SWORD"]):
+                units, doc = TextureAdapter().extract(src, "ui.png")
+            self.assertEqual([u.source for u in units], ["SAVE GAME", "IRON SWORD"])
+            self.assertTrue(all(u.path.startswith("ocr[") for u in units))
+            self.assertEqual(doc["manual_srcs"], [])
+            self.assertEqual([b["rect"] for b in doc["blocks"]],
+                             [[20, 20, 180, 30], [20, 75, 200, 30]])
+        finally:
+            tmp.cleanup()
+
+    def _image(self, path: Path) -> None:
+        from PIL import Image, ImageDraw, ImageFont
+        path.parent.mkdir(parents=True, exist_ok=True)
+        img = Image.new("RGB", (420, 140), (235, 235, 235))
+        d = ImageDraw.Draw(img)
+        f = ImageFont.truetype("arial.ttf", 30)
+        d.text((20, 20), "SAVE GAME", font=f, fill=(25, 25, 25))
+        d.text((20, 75), "IRON SWORD", font=f, fill=(25, 25, 25))
+        img.save(path)
+
+    def test_vlm_and_ocr_indices_never_collide(self):
+        """VLM 条目下标和 OCR 块下标必须分开记，否则标题会被误删。
+
+        实测踩过：OCR 只认出 2 块、VLM 认出 5 条，匹配集混用下标后
+        VLM 的第 0 条（大标题）被当成"已匹配"丢掉了。
+        """
+        from unittest import mock
+        from tools.gametrans.adapters.texture import TextureAdapter
+        tmp, game, work = scenario(seed=False)
+        try:
+            src = game / "ui.png"
+            self._image(src)
+            vlm = ["EXTRA TITLE", "SAVE GAME", "IRON SWORD"]
+            with mock.patch("tools.gametrans.adapters.texture._vlm_texts",
+                            return_value=vlm):
+                units, _doc = TextureAdapter().extract(src, "ui.png")
+            srcs = [u.source for u in units]
+            self.assertIn("EXTRA TITLE", srcs)
+            self.assertIn("SAVE GAME", srcs)
+            # 已匹配到框的不能再当无框条目重复出现
+            self.assertNotIn("manual[1]", [u.path for u in units])
+        finally:
+            tmp.cleanup()
+
+    def test_ring_std_flags_crossing_backgrounds(self):
+        import numpy as np
+        from tools.gametrans.adapters.texture import _ring_std
+        flat = np.full((100, 100, 3), 200, np.uint8)
+        boundary = flat.copy()
+        boundary[:, :50] = 20
+        self.assertLess(_ring_std(flat, 40, 40, 20, 20), 2)
+        self.assertGreater(_ring_std(boundary, 40, 40, 20, 20), 50)
+
+    def test_registered_for_image_extensions(self):
+        from tools.gametrans.adapters import pick
+        from tools.gametrans.adapters.texture import TextureAdapter
+        for name in ("ui.png", "a.JPG", "b.webp"):
+            self.assertIsInstance(pick(Path(name)), TextureAdapter, name)
+
+    def test_extract_gives_boxes_and_length_limits(self):
+        from tools.gametrans.adapters.texture import TextureAdapter
+        tmp, game, work = scenario(seed=False)
+        try:
+            src = game / "ui.png"
+            self._image(src)
+            units, doc = TextureAdapter().extract(src, "ui.png")
+            self.assertEqual([u.source for u in units], ["SAVE GAME", "IRON SWORD"])
+            self.assertTrue(all(u.path.startswith("ocr[") for u in units))
+            self.assertTrue(all(0 < u.max_len < 20 for u in units))
+            self.assertEqual(len(doc["blocks"]), 2)
+        finally:
+            tmp.cleanup()
+
+    def test_repack_removes_source_text(self):
+        import cv2
+        from app.ocr import shared_engine
+        from tools.gametrans.adapters.texture import TextureAdapter
+        tmp, game, work = scenario(seed=False)
+        try:
+            src = game / "ui.png"
+            self._image(src)
+            ad = TextureAdapter()
+            _units, doc = ad.extract(src, "ui.png")
+            out = game / "out.png"
+            n = ad.repack(doc, {"ocr[0]": "保存游戏", "ocr[1]": "铁剑"}, out)
+            self.assertEqual(n, 2)
+            got = [b.text for b in shared_engine().run(cv2.imread(str(out)))]
+            self.assertTrue(any("保存游戏" in t for t in got), got)
+            self.assertTrue(any("铁剑" in t for t in got), got)
+            self.assertFalse(any("SAVE" in t or "IRON" in t for t in got), got)
+        finally:
+            tmp.cleanup()
+
+    def test_full_pipeline_writes_texture_into_patch(self):
+        """图片必须被默认抽取范围收进来，并作为补丁产出。"""
+        import zipfile
+        tmp, game, work = scenario(seed=False)
+        try:
+            self._image(game / "data" / "ui.png")
+            proj = Project(game, work)
+            units = proj.extract()
+            self.assertEqual(len(units), 2)
+            proj.translate(_FakeModel({"SAVE GAME": "保存游戏",
+                                       "IRON SWORD": "铁剑"}))
+            zip_path = proj.build()
+            with zipfile.ZipFile(zip_path) as z:
+                names = z.namelist()
+            self.assertTrue(any(n.endswith("data/ui.png") for n in names), names)
         finally:
             tmp.cleanup()
 

@@ -97,8 +97,8 @@ def main() -> int:
 
     print("[4] Overlay 脏区覆盖旧位置与底衬外扩")
     from PySide6.QtWidgets import QApplication
-    from PySide6.QtCore import QRect, QPoint
-    app = QApplication.instance() or QApplication(sys.argv)
+    from PySide6.QtCore import QPoint
+    _app = QApplication.instance() or QApplication(sys.argv)
     from .overlay import Overlay, OverlayItem, cover_of
     ov = Overlay()
     ov.resize(W, H)

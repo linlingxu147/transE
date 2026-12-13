@@ -1,0 +1,192 @@
+{
+  "engine": "Hy-MT3 1.8B · Q4 · CUDA",
+  "contexts": {
+    "hotel": {
+      "supervisor": {
+        "topic": "Booking Process",
+        "register": "document",
+        "glossary": {
+          "Open dates": "可选入住日期",
+          "Charge per night": "每晚收费",
+          "Lead guest": "领队",
+          "Apply filters": "应用筛选",
+          "Save search": "保存搜索",
+          "Room type": "房间类型"
+        },
+        "raw": "```json\n{\n  \"topic\": \"Booking Process\",\n  \"register\": \"document\",\n  \"glossary\": {\n    \"Open dates\": \"可选入住日期\",\n    \"Charge per night\": \"每晚收费\",\n    \"Lead guest\": \"领队\",\n    \"Apply filters\": \"应用筛选\",\n    \"Save search\": \"保存搜索\",\n    \"Room type\": \"房间类型\"\n  }\n}\n```",
+        "ms": 395.6
+      },
+      "baseline_correct": "1/5",
+      "context_correct": "2/5",
+      "baseline_mt_ms_avg": 42.0,
+      "context_mt_ms_avg": 48.9,
+      "rows": [
+        {
+          "word": "Book",
+          "expect": "预订",
+          "baseline": "书",
+          "with_context": "预订",
+          "base_ok": false,
+          "ctx_ok": true
+        },
+        {
+          "word": "Open",
+          "expect": "可预订",
+          "baseline": "打开",
+          "with_context": "可选入住日期",
+          "base_ok": false,
+          "ctx_ok": false
+        },
+        {
+          "word": "Charge",
+          "expect": "费用",
+          "baseline": "充电",
+          "with_context": "每晚收费",
+          "base_ok": false,
+          "ctx_ok": false
+        },
+        {
+          "word": "Lead",
+          "expect": "主要入住人",
+          "baseline": "领先",
+          "with_context": "领队",
+          "base_ok": false,
+          "ctx_ok": false
+        },
+        {
+          "word": "Apply",
+          "expect": "应用",
+          "baseline": "应用",
+          "with_context": "应用",
+          "base_ok": true,
+          "ctx_ok": true
+        }
+      ]
+    },
+    "editor": {
+      "supervisor": {
+        "topic": "文件编辑器操作",
+        "register": "ui|document|subtitle",
+        "glossary": {
+          "Open file": "打开文件",
+          "Book library": "书库",
+          "Charge battery": "充电电池",
+          "Lead author": "作者",
+          "Apply changes": "应用更改",
+          "Save as": "另存为",
+          "Restore defaults": "恢复默认值"
+        },
+        "raw": "```json\n{\n  \"topic\": \"文件编辑器操作\",\n  \"register\": \"ui|document|subtitle\",\n  \"glossary\": {\n    \"Open file\": \"打开文件\",\n    \"Book library\": \"书库\",\n    \"Charge battery\": \"充电电池\",\n    \"Lead author\": \"作者\",\n    \"Apply changes\": \"应用更改\",\n    \"Save as\": \"另存为\",\n    \"Restore defaults\": \"恢复默认值\"\n  }\n}\n```",
+        "ms": 452.0
+      },
+      "baseline_correct": "3/5",
+      "context_correct": "3/5",
+      "baseline_mt_ms_avg": 34.3,
+      "context_mt_ms_avg": 45.1,
+      "rows": [
+        {
+          "word": "Book",
+          "expect": "书籍",
+          "baseline": "书",
+          "with_context": "书库",
+          "base_ok": false,
+          "ctx_ok": false
+        },
+        {
+          "word": "Open",
+          "expect": "打开",
+          "baseline": "打开",
+          "with_context": "打开文件",
+          "base_ok": true,
+          "ctx_ok": true
+        },
+        {
+          "word": "Charge",
+          "expect": "充电",
+          "baseline": "充电",
+          "with_context": "充电电池",
+          "base_ok": true,
+          "ctx_ok": true
+        },
+        {
+          "word": "Lead",
+          "expect": "引导",
+          "baseline": "领先",
+          "with_context": "作者",
+          "base_ok": false,
+          "ctx_ok": false
+        },
+        {
+          "word": "Apply",
+          "expect": "应用",
+          "baseline": "应用",
+          "with_context": "应用更改",
+          "base_ok": true,
+          "ctx_ok": true
+        }
+      ]
+    }
+  },
+  "phrases_hotel": {
+    "supervisor_glossary": {
+      "Open dates": "可选入住日期",
+      "Charge per night": "每晚收费",
+      "Lead guest": "领队",
+      "Apply filters": "应用筛选",
+      "Save search": "保存搜索",
+      "Room type": "房间类型"
+    },
+    "baseline_wrong_domain": "1/5",
+    "context_wrong_domain": "0/5",
+    "rows": [
+      {
+        "phrase": "Book now",
+        "baseline": "立即预订",
+        "with_context": "立即预订",
+        "base_wrong_domain": false,
+        "ctx_wrong_domain": false
+      },
+      {
+        "phrase": "Open dates",
+        "baseline": "开放日期",
+        "with_context": "可选入住日期",
+        "base_wrong_domain": false,
+        "ctx_wrong_domain": false
+      },
+      {
+        "phrase": "Charge per night",
+        "baseline": "每晚充电量",
+        "with_context": "每晚收费",
+        "base_wrong_domain": true,
+        "ctx_wrong_domain": false
+      },
+      {
+        "phrase": "Lead guest",
+        "baseline": "领唱嘉宾",
+        "with_context": "领队",
+        "base_wrong_domain": false,
+        "ctx_wrong_domain": false
+      },
+      {
+        "phrase": "Apply filters",
+        "baseline": "应用滤镜",
+        "with_context": "应用筛选",
+        "base_wrong_domain": false,
+        "ctx_wrong_domain": false
+      }
+    ]
+  },
+  "consistency": {
+    "glossary": {
+      "Workspace": "工作区"
+    },
+    "outputs": [
+      "打开工作区设置",
+      "工作区成员",
+      "导出工作区数据",
+      "工作区权限",
+      "离开工作区"
+    ],
+    "all_contain": true
+  }
+}

@@ -1,0 +1,11 @@
+winrt/windows/graphics/imaging/__init__.py,sha256=YDOn_6kmQG6_tlDxalwAjB7oZJE-sp77L8I353BS_1g,3260
+winrt/windows/graphics/imaging/__init__.pyi,sha256=Om4ulrfhq8qVL7eIJFLxFupHe0twoIaa-tweTeOOsW8,57763
+winrt/windows/graphics/imaging/__pycache__/__init__.cpython-313.pyc,,
+winrt/windows/graphics/imaging/_table.pywinrt,sha256=Ij1DzpjP710UbQVHrCHdWIvhhttTsrblOA6IPwWDQsg,52184
+winrt/windows/graphics/imaging/py.typed,sha256=47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU,0
+winrt_windows_graphics_imaging-4!10.0.28000.2957.dist-info/INSTALLER,sha256=zuuue4knoyJ-UwPPXg8fezS7VCrXJQrAP7zeNuwvFQg,4
+winrt_windows_graphics_imaging-4!10.0.28000.2957.dist-info/METADATA,sha256=xQjdC0Ku5h6wNiDKMK_r7UXnI9xhR47GO-YHALU7FJ4,2199
+winrt_windows_graphics_imaging-4!10.0.28000.2957.dist-info/RECORD,,
+winrt_windows_graphics_imaging-4!10.0.28000.2957.dist-info/REQUESTED,sha256=47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU,0
+winrt_windows_graphics_imaging-4!10.0.28000.2957.dist-info/WHEEL,sha256=W3fkpkm7-wf9vBI5Z-7s0eWkeM-spu78I8Neb98DeEg,87
+winrt_windows_graphics_imaging-4!10.0.28000.2957.dist-info/licenses/LICENSE,sha256=dyVKOMqPV0fimbzMhqN3zpg6K6Y2OlekwrdfiZTBm8M,1225

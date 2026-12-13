@@ -49,6 +49,17 @@ def src_px_of(blk) -> float:
     return float(blk.meta.get("line_h", blk.rect[3])) / LINE_H_FACTOR
 
 
+def _revive(r: "Region") -> None:
+    """重新确认这块还活着：清掉 stale 标记与宽限计数。
+
+    stale 区域在覆盖层里是被隐藏的，stale_n 决定它还能撑几轮。两个标记都只
+    增不清的话，被重新匹配上的区域会永久消失（hover 引起的重分组最容易
+    触发），或者宽限轮形同虚设。
+    """
+    r.meta.pop("stale", None)
+    r.meta.pop("stale_n", None)
+
+
 @dataclass
 class Region:
     rid: int
@@ -149,6 +160,8 @@ class RegionStore:
                     for b in blocks[1:]:
                         nu = _union(nu, b.rect)
                     if iou(ou, nu) >= 0.85 and not full_frame:
+                        for r in old:
+                            _revive(r)
                         return []
                     # full_frame（首帧/停稳重读）是几何权威：即使内容没变也
                     # 继续走逐块匹配，把区域吸附到 OCR 真值，消掉运动补偿
@@ -166,6 +179,7 @@ class RegionStore:
 
                 if match is not None:
                     consumed.add(match.rid)
+                    _revive(match)
                     deltas.append((blk.rect[0] - match.rect[0],
                                    blk.rect[1] - match.rect[1]))
                     match.src_px = src_px_of(blk)
@@ -198,6 +212,7 @@ class RegionStore:
                             break
                     if carry is not None:
                         consumed.add(carry.rid)
+                        _revive(carry)
                         deltas.append((blk.rect[0] - carry.rect[0],
                                        blk.rect[1] - carry.rect[1]))
                         carry.rect = blk.rect
@@ -265,7 +280,7 @@ class RegionStore:
                 return None  # 过期结果，直接丢弃
             r.tgt = text
             r.stage = "ready"
-            r.meta.pop("stale", None)
+            _revive(r)
             # 新译文就绪：原子替换，移除被它覆盖的 stale 旧区域，
             # 保证同一帧内"旧译文->新译文"，不出现空窗。
             for rid_old, ro in list(self._regions.items()):

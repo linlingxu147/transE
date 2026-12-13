@@ -1,0 +1,62 @@
+{
+  "vlm_boot_ms": 2455.8,
+  "table": {
+    "vlm_OCR": {
+      "ms": 819.0,
+      "recall": 1.0,
+      "missing": [],
+      "output": "Region  Q1  Q2  Q3  Q4  FY total\nNorth America  4.2M  4.8M  5.1M  6.3M  20.4M\nEurope  3.1M  3.4M  3.9M  4.4M  14.8M\nAsia Pacific  2.7M  3.2M  3.8M  4.9M  14.6M\nLatin America  1.1M  1.3M  1.5M  1.8M  5.7M\nTotal  11.1M  12.7M  14.3M  17.4M  55.5M"
+    },
+    "vlm_Table": {
+      "ms": 821.2,
+      "recall": 1.0,
+      "missing": [],
+      "output": "Region  Q1  Q2  Q3  Q4  FY total  \nNorth America  4.2M  4.8M  5.1M  6.3M  20.4M  \nEurope  3.1M  3.4M  3.9M  4.4M  14.8M  \nAsia Pacific  2.7M  3.2M  3.8M  4.9M  14.6M  \nLatin America  1.1M  1.3M  1.5M  1.8M  5.7M  \nTotal  11.1M  12.7M  14.3M  17.4M  55.5M"
+    },
+    "rapidocr": {
+      "ms": 2092.2,
+      "recall": 1.0,
+      "missing": [],
+      "output": "Q1 Q2 Q3 Region Q4 FY total 4.8M North America 4.2M 5.1M 6.3M 20.4M Europe 3.1M 3.4M 3.9M 4.4M 14.8M 3.2M 3.8M Asia Pacific 2.7M 4.9M 14.6M Latin America 1.8M 1.1M 1.3M 1.5M 5.7M Total 11.1M 12.7M 14.3M 17.4M 55.5M"
+    },
+    "windows_ocr": {
+      "ms": 66.0,
+      "recall": 0.889,
+      "missing": [
+        "Q1",
+        "Q2",
+        "Q3",
+        "Q4"
+      ],
+      "output": "Region QI North America 4.2M Europe 3.1M Asia Pacific 2.7M Latin America 1.1M Total 11.1M 4.8M 3.4M 3.2M 1.3M 12.7M 5.1M 3.9M 3.8M 1.5M 14.3M 6.3M 4.4M 4.9M 1.8M 17.4M FY total 20.4M 14.8M 14.6M 5.7M 55.5M"
+    }
+  },
+  "game": {
+    "vlm_OCR": {
+      "ms": 68.7,
+      "recall": 1.0,
+      "missing": [],
+      "output": "MASTER VOLUME\nGRAPHICS QUALITY\nPRESS ESC TO RESUME"
+    },
+    "vlm_Table": {
+      "ms": 185.3,
+      "recall": 1.0,
+      "missing": [],
+      "output": "MASTER VOLUME\nGRAPHICS QUALITY\nPRESS ESC TO RESUME"
+    },
+    "rapidocr": {
+      "ms": 1664.6,
+      "recall": 0.667,
+      "missing": [
+        "PRESS ESC TO RESUME"
+      ],
+      "output": "MASTER VOLUME GRAPHICS QUALITY PRESS SESCTORESUME"
+    },
+    "windows_ocr": {
+      "ms": 11.8,
+      "recall": 1.0,
+      "missing": [],
+      "output": "MASTER VOLUME GRAPHICS QUALITY PRESS ESC TO RESUME"
+    }
+  }
+}

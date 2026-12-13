@@ -1,6 +1,6 @@
 # transE
 
-桌面端实时屏幕翻译。**全程本地推理**，选中一个窗口，把里面的外文原地替换成中文，覆盖层鼠标穿透、不影响正常操作。
+桌面端实时屏幕翻译。**全程本地推理**，选中一个窗口，把里面的外文原地替换成中文，覆盖层鼠标穿透、不影响正常操作。也可以用 `Ctrl+Alt+Q` 框选任意区域（翻译 / 提取表格），或开启悬停取词，在标准控件上停留 250 ms 即译。
 
 设计文档见 [`DESIGN.md`](DESIGN.md)，技术方案见 [`docs/proposal.md`](docs/proposal.md)。
 
@@ -15,8 +15,9 @@ setup.bat     :: 一次性，幂等，可重复跑
 run.bat       :: 日常启动
 ```
 
-依赖装在项目自带的 `.venv` 里，**不动系统 Python**。需要先装 **Python 3.13 64 位**（安装时勾选 "Add Python to PATH"）。
-`setup.bat` 会自动探测基础解释器（`py -3.13` → PATH 里的 `python`）；若自动探测不到，可先设环境变量：
+依赖装在项目自带的 `.venv` 里，**不动系统 Python**。机器上没有 Python 也没关系：`setup.bat` 会先自动下载官方 Python 3.13.9，静默装到 `%LOCALAPPDATA%\Programs\Python\Python313`（仅当前用户，不需要管理员权限），再建环境和装依赖。
+
+探测顺序是环境变量 `BASEPY` → `py -3.13` → PATH 里的 `python`；找到但不可用时同样走自动安装。要用已有解释器就先设：
 ```bat
 set BASEPY=C:\path\to\python.exe
 ```
@@ -36,6 +37,62 @@ set BASEPY=C:\path\to\python.exe
 
 ---
 
+## 源码包安装（Windows）
+
+从 `transE-src-*.zip` 解压后，目录里应当有 `setup.bat`、`requirements.txt`、`settings.example.json`、`app/`、`tools/check_env.py`，以及 `tools/llama/bin/`（llama.cpp 的 CPU 后端，约 65 MB）。**不要把 `setup.bat` 单独拷到别处运行**，它按自身所在目录找项目和 `.venv`。
+
+`tools/llama/bin/` 必须随包存在：默认模型 Hy-MT3 1.8B 走 `llama-server.exe`，缺了这个目录程序起不来。`tools/llama/bin-cuda/`（约 808 MB）**不在源码包里**——只有想用显卡加速才需要，按下面「显卡加速」一节自行放置，缺了会自动退回 CPU。
+
+`setup.bat` 以 GBK（cp936）+ CRLF 保存，适配中文 Windows 控制台；如需修改，请保持该编码和行尾，不要另存为 UTF-8。
+
+### 前提
+
+- Windows 10/11 x64；自动安装 Python 时用到 PowerShell 或 `curl`（两者系统通常都有）。
+- 磁盘约 2 GB（依赖 + `.venv`）；首次安装需要联网下载 Python（约 28 MB）和 PyPI 包。
+- 不需要管理员权限；不会动系统 Python，也不会把自动安装的 Python 写进 PATH（安装参数 `PrependPath=0`）。
+
+### 双击流程
+
+1. 双击 `setup.bat`。也可以带 `--run`，环境建好后直接启动：
+
+   ```bat
+   setup.bat --run
+   ```
+
+2. 脚本依次执行：
+   - 探测 Python 3.13 x64：`BASEPY` → `py -3.13` → PATH 里的 `python`；没有、版本不对或不可用时，自动下载安装官方 3.13.9 到 `%LOCALAPPDATA%\Programs\Python\Python313`。
+   - 已有 `.venv` 且是 3.13 x64 则复用；**不是则报错停下，不自动删除**（先关程序，把旧 `.venv` 改名或删除后再重跑）。
+   - 升级 pip，按 `requirements.txt` 安装依赖；清华源失败会自动改走官方 PyPI。
+   - 补齐 conda 建 venv 时缺的 `python3.dll` / `python313.dll`。
+   - 创建 `data/`、`models/`；`settings.json` 不存在时从 `settings.example.json` 复制一份，**已存在绝不覆盖**。
+   - 运行 `tools/check_env.py`，校验 Python 版本与位数、PySide6、numpy / OpenCV / ONNXRuntime / RapidOCR / CTranslate2、winrt、uiautomation、comtypes，以及 `app.win_ocr` / `app.hover` / `app.lens` 三个入口。
+3. 看到「环境就绪」后，双击 `run.bat` 启动；或直接用 `setup.bat --run`。
+
+重复运行 `setup.bat` 是安全的：已存在的 `.venv`、已满足的依赖、已有 `settings.json` 和目录都会保留。要彻底重来，先关掉程序，再把 `.venv` 改名或删除后重跑。
+
+### 模型放在哪
+
+模型不随源码包下载，也不会自动下载。两种方式：
+
+- **推荐**：启动后到「模型」页下载（如 OPUS-MT int8，约 123 MB），落盘到源码目录下的 `models\<类型>\<模型 ID>\`。
+- 手动放置：按模型页/下载清单的目录结构放到 `models\` 下；或者设置环境变量 `TRANSE_MODELS_DIR` 指向自定义目录（多机共享、把权重放大盘都行）：
+
+  ```bat
+  set TRANSE_MODELS_DIR=D:\transE-models
+  run.bat
+  ```
+
+  默认位置就是解压目录里的 `models\`，跟项目一起拷走即可复现整套环境；不设 `TRANSE_MODELS_DIR` 时以它为准。源码包里的 `models/` 是空占位目录，下载的权重会直接写进去。
+
+### 安装失败时
+
+- 脚本会打印具体阶段和错误，最后停住等按键；修正后重跑即可，不会破坏已有环境。
+- Python 下载失败：手动安装 [Python 3.13 x64](https://www.python.org/downloads/release/python-3139/)，然后 `set BASEPY=C:\path\to\python.exe` 再运行 `setup.bat`。
+- 依赖下载慢或失败：检查网络/代理；脚本先走清华镜像，失败会自动重试官方源。两个源都不通时需要先配置可用的 pip 源。
+- 校验报某个 `import` 失败：错误里会给出模块名和异常；优先检查 `.venv` 是否完整（改名后重跑）以及 Python 是否为 64 位。
+
+---
+
 ## 场景：游戏为主
 
 实时页有「场景」选项，**默认游戏档**。
@@ -52,6 +109,30 @@ set BASEPY=C:\path\to\python.exe
 代价是首次检出晚约一帧（12fps 下 ~83ms）。实测稳态运行后改文字，游戏档在第 2 帧检出、之后不再重复触发；暂停恢复后首帧仍全量。
 
 **游戏场景最大的实际坑是独占全屏**：覆盖层是独立顶层窗口，独占全屏游戏看不到它。目标窗口铺满显示器时会给出提示，需要把游戏画面模式改成「无边框窗口」或「窗口化全屏」。程序无法可靠区分独占全屏和无边框，所以只提示条件与后果，不断言当前是哪种。
+
+---
+
+## 框选翻译（Lens）：`Ctrl+Alt+Q`，翻译 / 提取表格
+
+游戏对话、弹窗、报错、图片里的字，不用先切到主面板：
+
+- **四个入口**：全局热键 `Ctrl+Alt+Q`（任何程序前台时都有效）、「文本翻译」页的「框选翻译」、功能条上的裁剪图标、托盘菜单的「框选翻译」。
+- **截前先藏自己**：按下后主面板 / 功能条会先隐藏，再冻结桌面底图，所以截出来的画面里不会有 transE 自己的窗口；取消框选会恢复原来的形态，结果面板关闭后主面板才回来。
+- **双通道 OCR**：翻译默认走 Windows.Media.Ocr 快车道（20 ms 级）；快车道没读到文字时自动升级到 RapidOCR 密车道。小号粗体表头会被 Windows OCR 吞掉，所以**提取表格固定走密车道**。
+- **翻译模式**：和实时链路同一套引擎、缓存与后处理（拼行、合段落、过滤代码 / 纯数字 / 已是目标语言的文本）。结果面板可复制译文或原文，先出 OCR 原文、再按行补译文。
+- **提取表格**：确定性几何重建（行按 y 中心聚类、列按左缘聚类），不调用任何模型、不编造内容；预览 Markdown，一键复制 TSV / CSV，粘进 Excel 就是网格。6×6 基准 36/36 单元格正确。框选要贴着表格：选区里混进来的其它文字也会被如实重建成网格。
+- **解释 β**：概念验证入口，只在设置里配置了 OpenAI 兼容端点时可用；端点不可用时明确提示降级，不影响翻译与表格提取。
+
+---
+
+## 悬停取词翻译（默认关闭）
+
+在「实时翻译」页或托盘菜单里显式开启后，鼠标在**同一位置停留 250 ms** 就会读取光标下的文本并翻译，浮卡贴在光标旁：
+
+- 只读 UI Automation 暴露文本的标准控件（记事本、Edge、Word 等），**不做 OCR 兜底**：纯像素画面请用 `Ctrl+Alt+Q` 框选，否则鼠标停在任意位置都会弹卡。
+- 浮卡是 `Qt.Tool` + `WS_EX_NOACTIVATE`，不抢焦点、不进任务栏；Esc、点击浮卡外或移开光标即收起。
+- 忽略 transE 自己的窗口；与实时覆盖、文本页共用同一套缓存、词表与引擎。
+- 首次开启才初始化 UIA（约 0.2 s），关闭状态完全不读 UIA。
 
 ---
 
@@ -212,7 +293,7 @@ OPUS-MT 这类专用 NMT 对孤立界面词是域外输入，`Master Volume` 会
 它不是进程内推理，而是把 GGUF 交给 `llama-server.exe` 常驻进程，Python 走 HTTP
 （OpenAI 兼容接口）。所以有两个额外前提：
 
-- `tools\llama\bin\llama-server.exe` 必须在位（llama.cpp b12913，24 MB，随项目附带）
+- `tools\llama\bin\llama-server.exe` 必须在位（llama.cpp b12913，CPU 后端整套约 65 MB，随源码包附带）
 - 运行时**常驻约 1.5 GB**：有 NVIDIA 卡走显存，否则走内存
 
 后端按优先级自动挑，不用手动配：
@@ -225,6 +306,10 @@ OPUS-MT 这类专用 NMT 对孤立界面词是域外输入，`Master Volume` 会
 `bin-cuda` 里除 `ggml-cuda.dll` 外还要 `cudart64_13.dll`、`cublas64_13.dll`、
 `cublasLt64_13.dll`（来自同名 cudart 包）；缺一个就自动退回 CPU。CUDA 起不来
 （驱动不匹配、显存被占）也会自动回退，不会卡在错误上。
+
+**显卡加速是可选的，且不在源码包里**：`tools\llama\bin-cuda\` 约 808 MB，
+需要的人把这套 DLL 放到该目录（或用环境变量 `TRANSE_LLAMA_DIR` 指向别处的 llama 根目录）。
+没放就一律走 CPU，功能完整，只是一屏 1.1 s 而不是 0.16 s。
 
 **Vulkan 后端实测没有收益**，所以没接：同样 11 行批量，CPU 1113 ms，Vulkan 1236 ms。
 batch=1 的短请求上，Vulkan 的调度与显存往返开销盖过了算力优势。CUDA 的 kernel
@@ -420,6 +505,24 @@ run_bridge.bat                                  :: 只开浏览器桥接（不�
 
 ---
 
+## 构建分发包
+
+只发源码包，不出 exe 安装包或便携包。构建（仓库根目录执行）：
+
+```
+.venv\Scripts\python.exe tools/make_source_zip.py
+```
+
+产物 `transE-src-YYYYMMDD.zip`，约 35 MB（解压后约 81 MB）。脚本自带三项校验，任一不过即失败退出：
+
+- 关键文件齐全：`setup.bat`、`settings.example.json`、`app/` 入口、`tools/llama/bin/llama-server.exe` 等；
+- 排除项不混入：`models/`、`.venv/`、`data/`、`tools/llama/bin-cuda/`、任何 `.gguf` 与真实 `settings.json`；
+- 脚本本身合规：`setup.bat` 必须是 CRLF + GBK、`settings.example.json` 里 `api_key` 必须为空。
+
+包内 `tools/llama/bin/`（CPU 后端 65 MB）是必须的，默认模型走 `llama-server.exe`；`bin-cuda/`（808 MB）不进包，用户自行放置。模型权重一律不进包，由用户启动后在「模型」页下载。
+
+---
+
 ## 已知限制
 
 - 只做了窗口级捕获，**独占全屏游戏看不到覆盖层**，必须切无边框窗口。
@@ -427,11 +530,13 @@ run_bridge.bat                                  :: 只开浏览器桥接（不�
 - 游戏档首次检出比桌面档晚约一帧（~83ms）。
 - 本地 NMT 对孤立 UI 标签质量差，靠术语词表兜住；词表未覆盖的生僻术语仍可能错译。
 - NLLB int8 量化后语义损伤明显（Save→拯救），体积也大，不建议实时场景使用。
-- 没有全局热键，靠控制面板按钮。
+- 全局热键被其他程序占用时会在界面里提示；框选翻译仍可从「文本翻译」页、功能条或托盘菜单进入。
 - 跨显示器不同缩放未验证。
-- 滚动复用、UIA 文本源、inpaint 都还没实现，接口留在文档里。
+- 悬停取词只覆盖 UI Automation 曝露文本的标准控件；纯像素画面需框选。Windows OCR 对小号粗体表头召回有洞，表格提取已固定走 RapidOCR 密车道，不受影响。
+- 「解释 β」需要可用的 OpenAI 兼容端点；未配置时只提示降级，不阻塞翻译与表格提取。
+- 滚动复用、inpaint 都还没实现，接口留在文档里。
 - 模型来源是代码里的白名单，不支持填任意 URL——ONNX 可携带自定义 op，等价于可执行内容。
-- `setup.bat` 的 `BASEPY` 是硬编码路径，换机器需要改。
+- `setup.bat` 在没有 Python 时会自动安装官方 3.13.9；指定已有解释器用环境变量 `BASEPY`。
 - 浏览器扩展：原位替换模式对段内混排链接按碎片翻译；`chrome://` 等内部页与 file:// 页不支持；
   桥接端口若落在 Windows 保留段需手动换（见「浏览器扩展」一节）。
 

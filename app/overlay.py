@@ -9,7 +9,7 @@ from dataclasses import dataclass
 
 import numpy as np
 from PySide6.QtCore import QRect, QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QFontMetricsF, QImage, QPainter
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QImage, QPainter, QPen
 from PySide6.QtWidgets import QWidget
 
 from . import win32
@@ -17,6 +17,14 @@ from . import win32
 GWL_EXSTYLE = -20
 WS_EX_NOACTIVATE = 0x08000000
 WS_EX_TOOLWINDOW = 0x00000080
+
+# hwnd 是 64 位句柄：不声明 argtypes，ctypes 会按默认 c_int 截断，把窗口样式
+# 打到别的窗口上（或直接失败）——win32.py 里同样的调用都显式声明了类型。
+_user32 = ctypes.windll.user32
+_user32.GetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+_user32.GetWindowLongW.restype = ctypes.c_long
+_user32.SetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_long]
+_user32.SetWindowLongW.restype = ctypes.c_long
 
 FONT_FAMILY = "Microsoft YaHei UI"
 
@@ -115,13 +123,40 @@ def _drop_overlapping(items: list[OverlayItem], ratio: float = 0.2) -> list[Over
     return kept
 
 
+def _opacity(opacity_bg: int) -> int:
+    """把用户设的整体不透明度换算成 0–255，留个下限免得贴条彻底消失。"""
+    return max(24, min(255, int(opacity_bg * 0.93)))
+
+
+def _warm_plate(alpha: int) -> QColor:
+    """贴条底色：--slip 暖炭。"""
+    return QColor(23, 19, 14, max(0, min(255, alpha)))
+
+
+def _warm_bg(bgr: tuple, alpha: int) -> QColor:
+    """底衬往暖炭那头拉一点。
+
+    原实现直接取被覆盖像素的颜色，颜色上跟原图完全一致，但整块贴条读不出
+    「这是贴上去的」；全换成暖炭又会盖住原文的版面感。取中间：保持原底明度，
+    只把色相往 --slip 走三成。
+    """
+    b, g, r = bgr[0], bgr[1], bgr[2]
+    wr, wg, wb = 23, 19, 14          # --slip 的 RGB
+    k = 0.08
+    return QColor(int(r + (wr - r) * k), int(g + (wg - g) * k),
+                  int(b + (wb - b) * k), alpha)
+
+
 def paint_items(painter: QPainter, items: list[OverlayItem], ev_rect: QRectF,
                 opacity_bg: int = 255, font_cache: dict | None = None,
-                draw_patch: bool = True) -> None:
+                draw_patch: bool = True, skin: str = "slip") -> None:
+    """皮肤：slip=暖炭贴条（默认，最像「贴上去的」）/ glass=薄一层暖炭 /
+    minimal=不铺底，只换字（对版面改动最小）。"""
     cache = font_cache if font_cache is not None else {}
-    visible = [it for it in items
-               if it.text and QRectF(*it.rect).intersects(ev_rect)]
-    visible = _drop_overlapping(visible)
+    # 仲裁必须按全集算：只按本次脏区里的条目算，局部重绘会把被高 rev 条目
+    # 挤掉的译文重新画出来，与旁边那条叠在一起。
+    kept = _drop_overlapping([it for it in items if it.text])
+    visible = [it for it in kept if QRectF(*it.rect).intersects(ev_rect)]
 
     # 第一遍：只铺底衬。底衬外扩后难免与相邻行交叠，若"底衬+文字"逐条画，
     # 后一条的底衬会盖住前一条已画好的字（译文相互遮挡）。先把所有底衬铺完，
@@ -133,10 +168,22 @@ def paint_items(painter: QPainter, items: list[OverlayItem], ev_rect: QRectF,
         cover = QRectF(cover_of(it.rect))
         if draw_patch and it.patch is not None and not it.patch.isNull():
             painter.drawImage(cover, it.patch)
+        elif skin == "minimal":
+            continue          # 极简：不铺底，原文一字不动，只在上面换字
+        elif skin == "glass":
+            # 块底：暖炭半透明，原图还透出来。压在游戏/视频上有存在感，
+            # 压在正文上会挡阅读，所以不做默认。
+            alpha = int(_opacity(opacity_bg) * 0.62)
+            painter.setBrush(_warm_plate(alpha))
+            painter.setPen(QPen(QColor(59, 51, 40, 110), 1))
+            painter.drawRoundedRect(cover, 3, 3)
         else:
-            painter.setPen(Qt.NoPen)
-            bg = it.bg
-            painter.setBrush(QColor(bg[2], bg[1], bg[0], opacity_bg))
+            # 替换式（默认）：用采到的原底色把原文盖掉，再画译文——
+            # 这是这个工具的核心观感，贴条不能做成黑底块，否则整页正文变成
+            # 一排排黑条，读不下去。暖色只提一点点，保证缝看不出来。
+            alpha = int(_opacity(opacity_bg) * 0.97)
+            painter.setBrush(_warm_bg(it.bg, alpha))
+            painter.setPen(QPen(QColor(59, 51, 40, 90), 1))
             painter.drawRoundedRect(cover, 3, 3)
 
     # 第二遍：只画文字（含低对比底上的描边阴影）。
@@ -149,15 +196,20 @@ def paint_items(painter: QPainter, items: list[OverlayItem], ev_rect: QRectF,
         fg = it.fg
         color = QColor(fg[2], fg[1], fg[0])
         lum = 0.299 * it.bg[2] + 0.587 * it.bg[1] + 0.114 * it.bg[0]
-        if lum > 150 and color.lightness() > 150:
-            color = QColor(24, 24, 24)
-        elif lum < 90 and color.lightness() < 90:
-            color = QColor(238, 238, 238)
-
-        if 70 <= lum <= 165:
-            painter.setPen(QColor(0, 0, 0, 110))
-            painter.drawText(rect.translated(0, 1),
-                             int(Qt.AlignLeft | Qt.AlignVCenter | Qt.TextWordWrap), it.text)
+        if skin == "glass":
+            # 半透明暖炭底：字必须走暖白，跟随原文会在暗底上读不清
+            color = QColor(247, 242, 232)
+        else:
+            # 替换式 / 只换字：沿用采样字色，只在极端情况兜底
+            if lum > 150 and color.lightness() > 150:
+                color = QColor(24, 24, 24)
+            elif lum < 90 and color.lightness() < 90:
+                color = QColor(238, 238, 238)
+            if skin == "minimal" and 70 <= lum <= 165:
+                painter.setPen(QColor(0, 0, 0, 110))
+                painter.drawText(rect.translated(0, 1),
+                                 int(Qt.AlignLeft | Qt.AlignVCenter | Qt.TextWordWrap),
+                                 it.text)
 
         painter.setPen(color)
         painter.drawText(rect, int(Qt.AlignLeft | Qt.AlignVCenter | Qt.TextWordWrap), it.text)
@@ -181,6 +233,7 @@ class Overlay(QWidget):
         self._fonts: dict[int, QFont] = {}
         self._protected = False
         self.opacity_bg = 255
+        self.skin = "slip"          # slip / glass / minimal，见 paint_items
 
     def showEvent(self, event):  # noqa: N802
         super().showEvent(event)
@@ -188,13 +241,16 @@ class Overlay(QWidget):
             hwnd = int(self.winId())
             win32.exclude_from_capture(hwnd)
             try:
-                ex = ctypes.windll.user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-                ctypes.windll.user32.SetWindowLongW(
+                ex = _user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+                _user32.SetWindowLongW(
                     hwnd, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
                 )
             except Exception:
                 pass
-            self._protected = True
+            else:
+                # 只有真的设上了才算"保护过"：失败仍置位的话，下一次 showEvent
+                # 不会再试，这一层就永远没有 NOACTIVATE/TOOLWINDOW
+                self._protected = True
 
     def set_capturable(self, on: bool) -> None:
         """暂停时放开抓屏排除，好让系统截图拍得到译文。
@@ -237,6 +293,16 @@ class Overlay(QWidget):
                 changed = True
                 mark(cover_of(o.rect))
 
+        # 仲裁结果变了（被新来的高 rev 条目挤掉，或从被挤掉变成保留）也要重绘：
+        # 条目本身没变，不标脏区的话旧译文会以残影留在 backing store 里。
+        was = {i.rid for i in _drop_overlapping([i for i in self._items if i.text])}
+        now = {i.rid for i in _drop_overlapping([i for i in items if i.text])}
+        for rid in was ^ now:
+            it = new.get(rid) or old.get(rid)
+            if it is not None:
+                changed = True
+                mark(cover_of(it.rect))
+
         self._items = items
         if changed:
             # 脏区过大时局部重绘反而更慢（多次 clipped paint），直接整窗刷。
@@ -259,5 +325,6 @@ class Overlay(QWidget):
         painter.setRenderHint(QPainter.Antialiasing, True)
         painter.setRenderHint(QPainter.TextAntialiasing, True)
         painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
-        paint_items(painter, self._items, QRectF(event.rect()), self.opacity_bg, self._fonts)
+        paint_items(painter, self._items, QRectF(event.rect()), self.opacity_bg,
+                    self._fonts, skin=self.skin)
         painter.end()

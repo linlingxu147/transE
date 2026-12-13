@@ -108,7 +108,7 @@ def run() -> int:
                 if r.tgt:
                     print(f"  {r.src!r} → {r.tgt!r}")
             result["code"] = 0
-        except Exception as exc:
+        except Exception:
             import traceback
             traceback.print_exc()
         finally:

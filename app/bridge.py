@@ -32,6 +32,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from .log import get_logger, setup_logging
 from .translate import LLMTranslator, TranslateService, TranslationCache
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -147,6 +148,22 @@ class _Handler(BaseHTTPRequestHandler):
         cleaned = _clean_extension_origin(origin)
         return cleaned is not None and cleaned in self.server.service.allowed_origins
 
+    def _host_ok(self) -> bool:
+        """Host 必须是本机回环地址。
+
+        浏览器按 URL 填 Host；DNS 重绑定能让攻击者页面把 127.0.0.1 当成自己
+        的源，这时"不发 CORS 头"拦不住它读响应。端口也必须是我们监听的这个。
+        """
+        host = (self.headers.get("Host") or "").strip().lower()
+        if not host:
+            return False
+        name, sep, port = host.rpartition(":")
+        if not sep:
+            name, port = host, ""
+        if name not in ("127.0.0.1", "localhost"):
+            return False
+        return not port or port == str(self.server.server_address[1])
+
     def _reject(self, code: int, error: str) -> None:
         """拒绝时关掉连接：body 尚未读完，keep-alive 复用会把残留字节
         当成下一条请求解析，表现为浏览器莫名其妙收到 400。"""
@@ -166,6 +183,9 @@ class _Handler(BaseHTTPRequestHandler):
 
     # ---------------- 路由 ----------------
     def do_GET(self):  # noqa: N802
+        if not self._host_ok():
+            self._reject(403, "host not allowed")
+            return
         path = self.path.split("?", 1)[0]
         if path in ("/health", "/"):
             bs: BridgeServer = self.server.service
@@ -193,6 +213,9 @@ class _Handler(BaseHTTPRequestHandler):
         if path != "/translate":
             self._reject(404, "not found")
             return
+        if not self._host_ok():
+            self._reject(403, "host not allowed")
+            return
         if not self._origin_ok():
             self._reject(403, "origin not allowed")
             return
@@ -205,12 +228,19 @@ class _Handler(BaseHTTPRequestHandler):
             return
         try:
             req = json.loads(self.rfile.read(n).decode("utf-8"))
+            if not isinstance(req, dict):
+                raise ValueError("body 必须是 JSON 对象")
             texts = req["texts"]
-            assert isinstance(texts, list) and 1 <= len(texts) <= MAX_TEXTS
-            assert all(isinstance(t, str) and 0 < len(t) <= MAX_TEXT_LEN
-                       for t in texts)
+            # 校验必须显式写：assert 在 python -O / PYTHONOPTIMIZE 下整条消失，
+            # 超限批次会原样喂给翻译引擎。
+            if not (isinstance(texts, list) and 1 <= len(texts) <= MAX_TEXTS):
+                raise ValueError("texts 条数越界")
+            if not all(isinstance(t, str) and 0 < len(t) <= MAX_TEXT_LEN
+                       for t in texts):
+                raise ValueError("texts 元素非法")
             target = req.get("target") or self.server.service.target_lang
-            assert target in TARGETS
+            if target not in TARGETS:
+                raise ValueError("target 不支持")
         except Exception:
             self._send(400, {"ok": False,
                              "error": f"expect texts: 1..{MAX_TEXTS} strings"
@@ -223,6 +253,7 @@ class _Handler(BaseHTTPRequestHandler):
             # 这里可与桌面流水线并发调用，不必再串行化。
             results = bs.service.translate(texts, target)
         except Exception as exc:
+            get_logger("bridge").warning("翻译请求失败", exc_info=True)
             self._send(500, {"ok": False,
                              "error": f"{type(exc).__name__}: {exc}"})
             return
@@ -296,6 +327,9 @@ def _best_installed(src: str, tgt: str):
 
 
 def main() -> int:
+    # 独立形态（python -m app.bridge / run_bridge.bat）不经过 app.main，
+    # 这里自己初始化一次；嵌入形态已初始化过，setup_logging 是幂等的。
+    setup_logging()
     cfg = load_cfg()
     port = bridge_port(cfg)
     DATA.mkdir(exist_ok=True)
@@ -358,6 +392,7 @@ def main() -> int:
         except Exception as exc:
             state["error"] = f"{type(exc).__name__}: {exc}"
             service.primary = _build_cloud(cfg)
+            get_logger("bridge").warning("引擎加载失败，退回词表/云端兜底", exc_info=True)
             print(f"引擎加载失败（{state['error']}），退回词表/云端兜底")
         finally:
             state["loading"] = False

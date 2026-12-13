@@ -25,6 +25,8 @@ CATEGORIES: list[tuple[str, str, str, str]] = [
      "SPEAKER"),
     ("ocr", "文字识别", "屏幕取词用，随依赖内置，不需要下载。",
      "TEXT OCR"),
+    ("llm", "语境理解", "屏幕语境监督与生词解释用的通用小模型，异步运行不挡翻译。",
+     "CONTEXT LLM"),
 ]
 
 
@@ -32,8 +34,10 @@ def models_root() -> Path:
     base = os.environ.get("TRANSE_MODELS_DIR")
     if base:
         return Path(base)
-    local = os.environ.get("LOCALAPPDATA") or str(Path.home() / ".local" / "share")
-    return Path(local) / "transE" / "models"
+    # 默认跟着项目走：模型、配置、缓存、日志全在 ROOT 下，拷走整个项目就是
+    # 一套完整可运行的东西。TRANSE_MODELS_DIR 仍可覆盖（测试/多机共享）。
+    # 以前默认 %LOCALAPPDATA%/transE/models，会把 10GB 权重悄悄写到 C 盘。
+    return Path(__file__).resolve().parents[2] / "models"
 
 
 @dataclass
@@ -42,6 +46,38 @@ class FileSpec:
     local: str           # 落盘文件名
     size: int = 0        # 字节，仅用于展示与进度
     weight: bool = True  # 是否为模型权重（只有权重才做体积合理性校验）
+    # 可选内容哈希，**只在下载完成那一刻校验**（见 download._fetch）。
+    # 目前没有任何一个 spec 声明它——所以线上实际门槛只有 0.9 体积比，
+    # "体积对、内容坏"的文件仍然会被当成已安装。要补哈希用
+    # `python tools/hash_models.py` 生成当前已安装文件的声明，
+    # 确认这些文件本身是好的之后再填进来。
+    # 不在 installed()/file_complete() 里算：那儿每次刷界面都会调，权重动辄
+    # 2.8 GB，算一遍要几秒，等于把 UI 冻住。
+    sha256: str = ""
+
+
+# 权重文件要接近声明体积才算完整：下载中断留下的半截模型会被引擎当成完整
+# 文件加载，然后报一堆看不懂的错。阈值放到 90% 是因为注册表里的体积是按 MB
+# 四舍五入的估计值，卡太死会把正常文件误判成半截、每次启动都重下。
+WEIGHT_COMPLETE_RATIO = 0.9
+
+
+def file_complete(path: Path, f: FileSpec) -> bool:
+    """**便宜的**完整性判据：只看存在与体积，不读内容。
+
+    刻意不校验 `f.sha256`：这个函数被 installed() 每次刷模型页都调用一遍，
+    权重按 GB 算，逐个算哈希会把界面冻住几秒。内容校验只在下载收尾做一次
+    （download._fetch），落盘之后信任它——真要复验，用 tools/hash_models.py。
+    """
+    try:
+        actual = path.stat().st_size
+    except OSError:
+        return False
+    if actual <= 0:
+        return False
+    if f.weight and f.size and actual < f.size * WEIGHT_COMPLETE_RATIO:
+        return False
+    return True
 
 
 @dataclass
@@ -80,8 +116,7 @@ class ModelSpec:
         d = self.dir
         if not d.is_dir():
             return False
-        return all((d / f.local).is_file() and (d / f.local).stat().st_size > 0
-                   for f in self.files)
+        return all(file_complete(d / f.local, f) for f in self.files)
 
     def url(self, spec: FileSpec) -> str:
         return f"{MIRROR}/{self.repo}/resolve/main/{spec.remote}"
@@ -90,8 +125,7 @@ class ModelSpec:
         if self.builtin:
             return []
         d = self.dir
-        return [f for f in self.files
-                if not (d / f.local).is_file() or (d / f.local).stat().st_size == 0]
+        return [f for f in self.files if not file_complete(d / f.local, f)]
 
 
 def _marian(repo: str, quantized: bool, enc_mb: float, dec_mb: float) -> list[FileSpec]:
@@ -193,6 +227,18 @@ CATALOG: list[ModelSpec] = [
              "有 NVIDIA 显卡自动走 CUDA（一屏约 0.2s），否则 CPU 约 1.1s。",
     ),
     ModelSpec(
+        id="hymt3-7b-q4", name="Hy-MT3 7B · Q4（混元·离线档）", kind="nmt",
+        src="*", tgt="*", runtime="llama_server", quant="Q4_K_M",
+        speed=1, quality=5, license="Apache-2.0 (腾讯混元)",
+        repo="tencent/Hy-MT3-7B-GGUF",
+        files=[FileSpec("Hy-MT3-7B-Q4_K_M.gguf", "Hy-MT3-7B-Q4_K_M.gguf",
+                        5_145_531_232)],
+        note="质量档。权重 5.1GB，8GB 显存刚好能全层上卡（加 KV 约 6.1GB），"
+             "但吞吐只有 25–40 token/s：整屏 8–15 秒。适合文件翻译、游戏汉化、"
+             "整篇文档，不要用于实时取词——那条路请留 1.8B。显存不够会自动退回 "
+             "CPU，约 3–4 秒/屏。",
+    ),
+    ModelSpec(
         id="doc-layout",
         name="内置版面解析 · PDF / 图片",
         kind="doc", src="*", tgt="*", runtime="doc_layout", quant="—",
@@ -244,6 +290,46 @@ CATALOG: list[ModelSpec] = [
         repo="Systran/faster-whisper-medium",
         files=_whisper(1530),
         note="口音重、背景吵时明显更准，但 CPU 接近实时，建议配独显或只用按键说话。",
+    ),
+    ModelSpec(
+        # id 保留 1.5 作为稳定配置键；官方 GGUF 仓库已改名为 1.8，
+        # 旧 repo `PaddlePaddle/PaddleOCR-VL-GGUF` 实际不存在（下载 404）。
+        id="paddleocr-vl-1.5", name="PaddleOCR-VL 1.8 · 精读", kind="ocr",
+        src="*", tgt="*", runtime="vlm", quant="Q4_K_M",
+        speed=3, quality=5, license="Apache-2.0 (PaddlePaddle)",
+        repo="PaddlePaddle/PaddleOCR-VL-1.8-GGUF",
+        files=[FileSpec("PaddleOCR-VL-1.8-GGUF.gguf", "PaddleOCR-VL-1.8-GGUF.gguf",
+                        935_768_736),
+               FileSpec("PaddleOCR-VL-1.8-GGUF-mmproj.gguf",
+                        "PaddleOCR-VL-1.8-GGUF-mmproj.gguf", 881_770_560),
+               FileSpec("chat_template.jinja", "chat_template.jinja", 1831,
+                        weight=False)],
+        note="OCR 专用视觉模型。表格全召回且输出结构化网格，风格化游戏文字比 RapidOCR 少漏，"
+             "补 Windows OCR 丢小号粗体、RapidOCR 认不出描边艺术字的洞。"
+             "用于框选精读与贴图难例；速率约 1–2 秒/图，不进实时主链路。",
+    ),
+    ModelSpec(
+        id="qwen3-vl-2b", name="Qwen3-VL 2B · 通用视觉", kind="ocr",
+        src="*", tgt="*", runtime="vlm", quant="Q4_K_M",
+        speed=2, quality=5, license="Apache-2.0 (阿里云)",
+        repo="Qwen/Qwen3-VL-2B-Instruct-GGUF",
+        files=[FileSpec("Qwen3VL-2B-Instruct-Q4_K_M.gguf",
+                        "Qwen3VL-2B-Instruct-Q4_K_M.gguf", 1_107_409_952),
+               FileSpec("mmproj-Qwen3VL-2B-Instruct-F16.gguf",
+                        "mmproj-Qwen3VL-2B-Instruct-F16.gguf", 819_394_848)],
+        note="2B 通用视觉模型。官方 GGUF，共 1.93GB。实测：认字 3/5（PaddleOCR-VL 5/5），"
+             "但能按官方 bbox_2d 格式给出 5 处文字框和文字标签。适合与 PaddleOCR-VL "
+             "组成「专用模型认字 + 通用模型定位」的组合，替代 RapidOCR 的 fuzzy match。",
+    ),
+    ModelSpec(
+        id="qwen2.5-1.5b-q4", name="Qwen2.5 1.5B · 语境监督", kind="llm",
+        src="*", tgt="*", runtime="llama_server", quant="Q4_K_M",
+        speed=4, quality=3, license="Apache-2.0 (Qwen)",
+        repo="Qwen/Qwen2.5-1.5B-Instruct-GGUF",
+        files=[FileSpec("qwen2.5-1.5b-instruct-q4_k_m.gguf",
+                        "qwen2.5-1.5b-instruct-q4_k_m.gguf", 1_065_000_000)],
+        note="异步监督者：读当前屏幕产出主题/语域/术语表，注入快环修跨域错译、保术语一致。"
+             "不挡逐行翻译（快环延迟基本不变）。术语表偏短语级，7B+ 更稳。",
     ),
 ]
 

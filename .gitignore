@@ -8,18 +8,39 @@ __pycache__/
 # 运行时产物：缓存库、截图、临时工作目录
 data/*.db
 data/*.png
+data/*.db.bak-*
+# 离线词典（ECDICT 86MB，用 tools/build_lexicon.py 本地生成，不入库）
+data/dict/
 data/_ui/
 data/voice_test/
+# 生词本（用户数据）、comtypes 生成缓存、验证脚本与报告
+data/vocab.json
+data/comtypes/
+data/_*
 work/
 patch-*/
 *.log
 
+# 模型权重（模型管理页下载，约 11 GB，不入库；便携包单独随包分发）
+/models/
+
+# uiautomation 运行日志
+@AutomationLog.txt
+
+# comtypes 运行时生成的 UIA 包装缓存（vendor 内）
+app/vendor/comtypes/gen/
+lab/vendor/comtypes/gen/
+
+# 游戏翻译运行产物
+data/zato-*
+
 # llama.cpp CUDA 运行库：约 800 MB（cublasLt 单个 476 MB），随包分发或按 README 放置，不入库
 tools/llama/bin-cuda/
 
-# 本地配置与密钥
+# 本地配置与密钥（api_key 明文存放在 settings.json，模板见 settings.example.json）
 .env
 settings.local.json
+settings.json
 
 # 编辑器 / 系统
 .idea/
@@ -30,5 +51,22 @@ Thumbs.db
 # WorkBuddy 会话数据（记忆文件可按需单独纳入版本管理）
 .workbuddy/
 
-# 便携版打包产物（体积数 GB，不作为源码入库）
-transE-portable/
+# 便携包分发产物（体积数 GB，不入库）
+transE-portable*/
+transE-portable*.zip
+
+# 源码包产物
+transE-src-*.zip
+transE-*-source.zip
+
+# 实验场：模型权重（2.8GB）与 Edge profile（含 History / Login Data / Web Data），不入库
+lab/models/
+lab/v2/models/
+lab/edge_profile/
+lab/edge_plain_profile/
+
+# PyInstaller / Inno Setup 构建产物
+build/
+dist/
+installer/
+*.spec.bak

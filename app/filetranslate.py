@@ -114,7 +114,6 @@ def _report(on_progress, done: int, total: int) -> None:
 
 # ------------------------------------------------------------------ 文档
 def _table_paragraphs(table):
-    from docx.table import Table
     for row in table.rows:
         for cell in row.cells:
             for p in cell.paragraphs:

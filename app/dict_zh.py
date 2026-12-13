@@ -176,30 +176,17 @@ PHRASES: dict[str, str] = {
     "click to continue": "点击继续",
     "return to menu": "返回菜单",
     "back to game": "返回游戏",
-    "save and exit": "保存并退出",
-    "are you sure": "确定吗？",
-    "unsaved changes": "未保存的更改",
     "do you want to quit": "要退出吗？",
-    "apply changes": "应用更改",
-    "reset to default": "恢复默认设置",
     "terms of service": "服务条款",
     "privacy policy": "隐私政策",
     "access denied": "拒绝访问",
     "out of memory": "内存不足",
     "not found": "未找到",
     "connecting to server": "正在连接服务器",
-    "connection lost": "连接已断开",
     "select all": "全选",
     "new folder": "新建文件夹",
-    "master volume": "主音量",
-    "texture quality": "纹理质量",
-    "shadow quality": "阴影质量",
-    "anti-aliasing": "抗锯齿",
-    "field of view": "视野",
-    "invert y axis": "反转 Y 轴",
     "single player": "单人游戏",
     "multiplayer": "多人游戏",
-    "please wait": "请稍候",
     "come back later": "稍后再来",
     "out of stock": "已售罄",
     "level up": "升级",
@@ -229,13 +216,9 @@ PHRASES: dict[str, str] = {
     "sound": "声音",
     "music": "音乐",
     "volume": "音量",
-    "brightness": "亮度",
     "resolution": "分辨率",
     "fullscreen": "全屏",
-    "windowed": "窗口化",
     "borderless": "无边框",
-    "vsync": "垂直同步",
-    "quality": "质量",
     "sensitivity": "灵敏度",
     "achievements": "成就",
     "leaderboard": "排行榜",
@@ -261,7 +244,6 @@ PHRASES: dict[str, str] = {
     "strength": "力量",
     "agility": "敏捷",
     "intelligence": "智力",
-    "loading": "加载中",
     "error": "错误",
     "warning": "警告",
     "success": "成功",
@@ -315,8 +297,6 @@ PHRASES: dict[str, str] = {
     "today": "今天",
     "yesterday": "昨天",
     "save": "保存",
-    "cancel": "取消",
-    "apply": "应用",
     "close": "关闭",
     "exit": "退出",
     "quit": "退出",
@@ -357,20 +337,8 @@ PHRASES: dict[str, str] = {
     "tutorial": "教程",
     "practice": "练习",
     "campaign": "战役",
-    "yes": "是",
-    "no": "否",
-    "enabled": "已启用",
-    "disabled": "已禁用",
-    "high": "高",
-    "medium": "中",
-    "low": "低",
-    "ultra": "极高",
-    "auto": "自动",
-    "custom": "自定义",
-    "default": "默认",
     "none": "无",
     "all": "全部",
-    "ok": "确定",
 }
 
 # 单词兜底（只在前面的短语都没命中时逐词替换）
@@ -409,7 +377,7 @@ WORDS: dict[str, str] = {
     "ready": "就绪", "waiting": "等待中", "connect": "连接", "connection": "连接",
     "network": "网络", "server": "服务器", "online": "在线", "offline": "离线",
     "download": "下载", "upload": "上传", "install": "安装", "update": "更新",
-    "upgrade": "升级", "unlock": "解锁", "locked": "已锁定", "open": "打开",
+    "upgrade": "升级", "unlock": "解锁", "locked": "已锁定", 
     "the": "", "a": "", "an": "", "of": "的", "to": "到", "in": "在", "on": "在",
     "for": "用于", "with": "与", "and": "和", "or": "或", "is": "是", "are": "是",
     "you": "你", "your": "你的", "my": "我的", "all": "全部", "any": "任意",
@@ -419,7 +387,7 @@ WORDS: dict[str, str] = {
     "read": "读取", "write": "写入", "send": "发送", "receive": "接收", "share": "分享",
     "total": "总计", "current": "当前", "max": "最大", "min": "最小", "best": "最佳",
     "high": "高", "medium": "中", "low": "低", "normal": "普通", "hard": "困难",
-    "easy": "简单", "yes": "是", "no": "否", "ok": "确定", "not": "不", "no": "无",
+    "easy": "简单", "yes": "是", "no": "否", "ok": "确定", "not": "不",
 }
 
 
@@ -454,7 +422,7 @@ WORDS.update({
     "credits": "制作名单", "support": "支持", "contact": "联系", "license": "许可",
     "legal": "法律", "click": "点击", "release": "松开", "clear": "清除",
     "reset": "重置", "share": "分享", "invite": "邀请", "friend": "好友",
-    "friends": "好友", "party": "队伍", "guild": "公会", "preset": "预设",
+    "friends": "好友", "party": "队伍", "guild": "公会", 
 })
 
 
@@ -462,52 +430,3 @@ def lookup_phrase(text: str) -> str | None:
     key = text.strip().lower().rstrip(".:!?")
     return PHRASES.get(key)
 
-
-def _join_parts(parts: list[str]) -> str:
-    """中文之间不加空格，中英交界处补一个空格，避免粘成一坨。"""
-    out = ""
-    for p in parts:
-        if not p:
-            continue
-        if not out:
-            out = p
-        elif _is_cjk(out[-1]) or _is_cjk(p[0]):
-            out += p
-        else:
-            out += " " + p
-    return out
-
-
-def _is_cjk(ch: str) -> bool:
-    return "\u3400" <= ch <= "\u9fff" or "\u3040" <= ch <= "\u30ff" or "\uac00" <= ch <= "\ud7af"
-
-
-def word_by_word(text: str) -> str:
-    """先按 3/2/1 元短语做最长匹配，再逐词替换，未知词原样保留。
-
-    只用于离线演示与兜底，不追求通顺——真正的质量出口是云端 LLM。
-    """
-    tokens = text.split()
-    parts: list[str] = []
-    i = 0
-    while i < len(tokens):
-        matched = False
-        for n in (3, 2, 1):
-            if i + n > len(tokens):
-                continue
-            raw = " ".join(tokens[i:i + n])
-            key = raw.lower().strip(".,:;!?()[]{}\"'")
-            if key in PHRASES:
-                parts.append(PHRASES[key])
-                i += n
-                matched = True
-                break
-            if n == 1 and key in WORDS:
-                parts.append(WORDS[key])
-                i += 1
-                matched = True
-                break
-        if not matched:
-            parts.append(tokens[i])
-            i += 1
-    return _join_parts(parts)

@@ -22,6 +22,7 @@ MOD_NOREPEAT = 0x4000
 
 VK_SPACE = 0x20
 VK_S = 0x53
+VK_Q = 0x51
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 user32.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]

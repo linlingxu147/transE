@@ -1,0 +1,11 @@
+winrt/windows/storage/__init__.py,sha256=jJmbtejnfsgyIFGIjiCV3US-TK8j6XAjPCyZetvmX7o,11298
+winrt/windows/storage/__init__.pyi,sha256=MbmyLyDb4IVEq166JpBQ0s0QY63je6xEnargkBHl6Ns,133844
+winrt/windows/storage/__pycache__/__init__.cpython-313.pyc,,
+winrt/windows/storage/_table.pywinrt,sha256=exnPtXooaqL-JT2GNOKh8ygyfi3CiuFYeGzlTMzABJw,122008
+winrt/windows/storage/py.typed,sha256=47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU,0
+winrt_windows_storage-4!10.0.28000.2957.dist-info/INSTALLER,sha256=zuuue4knoyJ-UwPPXg8fezS7VCrXJQrAP7zeNuwvFQg,4
+winrt_windows_storage-4!10.0.28000.2957.dist-info/METADATA,sha256=C-xlNT7v7yaG3zH6xixd63FadC5SqO1FcqfC1hSlqxc,2386
+winrt_windows_storage-4!10.0.28000.2957.dist-info/RECORD,,
+winrt_windows_storage-4!10.0.28000.2957.dist-info/REQUESTED,sha256=47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU,0
+winrt_windows_storage-4!10.0.28000.2957.dist-info/WHEEL,sha256=W3fkpkm7-wf9vBI5Z-7s0eWkeM-spu78I8Neb98DeEg,87
+winrt_windows_storage-4!10.0.28000.2957.dist-info/licenses/LICENSE,sha256=dyVKOMqPV0fimbzMhqN3zpg6K6Y2OlekwrdfiZTBm8M,1225

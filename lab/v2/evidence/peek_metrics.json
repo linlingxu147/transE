@@ -1,0 +1,30 @@
+{
+  "dpr": 1.5,
+  "mode": "native",
+  "cold": {
+    "capture_ms": 36.23470000093221,
+    "ocr_ms": 142.74270000169054,
+    "lines": 34,
+    "translate_ms": 2042.0204000001831,
+    "cache_hits": 20,
+    "style_ms": 21.931700001005083,
+    "total_ms": 2242.929500003811
+  },
+  "ll_hook_fired": true,
+  "fade_in_ms": 0.0037999998312443495,
+  "fade_frame_ms_avg": 6.67,
+  "fade_frame_ms_max": 31.41,
+  "focus_not_stolen": true,
+  "click_through": true,
+  "window_under_point": 3541594,
+  "fadeout_residual_diff": 0.0,
+  "hot_cache": {
+    "capture_ms": 28.33469999677618,
+    "ocr_ms": 112.75389999718755,
+    "lines": 39,
+    "translate_ms": 386.003299998265,
+    "cache_hits": 24,
+    "style_ms": 7.2390000023006,
+    "total_ms": 534.3308999945293
+  }
+}

@@ -1,16 +1,33 @@
 @echo off
 setlocal EnableExtensions
-chcp 65001 >nul
+chcp 936 >nul 2>&1
 cd /d "%~dp0"
 
-rem ä¸€æ¬¡æ€§ç¯å¢ƒæ­å»ºï¼šå»º venv + è£…é”å®šç‰ˆæœ¬ + è¡¥ conda venv ç¼ºå¤±çš„ python DLL
-rem åŸºç¡€è§£é‡Šå™¨ä¼˜å…ˆçº§ï¼šç¯å¢ƒå˜é‡ BASEPY > py å¯åŠ¨å™¨(3.13) > PATH é‡Œçš„ python
+rem ============================================================
+rem transE source-package setup (Windows 10/11 x64)
+rem usage: double-click, or setup.bat --run to launch after setup
+rem idempotent: keep existing .venv / deps / settings.json / data / models
+rem ============================================================
 
+set "RUN_AFTER="
+if /I "%~1"=="--run" set "RUN_AFTER=1"
+if /I "%~1"=="-r" set "RUN_AFTER=1"
+
+set "PY_VERSION=3.13.9"
+set "PY_URL=https://www.python.org/ftp/python/%PY_VERSION%/python-%PY_VERSION%-amd64.exe"
+set "PY_TARGET=%LOCALAPPDATA%\Programs\Python\Python313"
+set "PY_INSTALLER=%TEMP%\transe-python-%PY_VERSION%-amd64.exe"
+set "PIP_MIRROR=https://pypi.tuna.tsinghua.edu.cn/simple"
+
+rem base interpreter priority: BASEPY > py launcher 3.13 > python on PATH
+rem if missing, not 3.13, or not 64-bit, install official Python 3.13.9
 set "BASEPY=%BASEPY%"
+if defined BASEPY set "BASEPY=%BASEPY:"=%"
+
 if not defined BASEPY (
     py -3.13 -c "import sys;print(sys.executable)" >"%TEMP%\transe_basepy.txt" 2>nul
     if exist "%TEMP%\transe_basepy.txt" (
-        set /p BASEPY=<"%TEMP%\transe_basepy.txt"
+        for %%F in ("%TEMP%\transe_basepy.txt") do if %%~zF GTR 0 set /p BASEPY=<"%TEMP%\transe_basepy.txt"
         del "%TEMP%\transe_basepy.txt" >nul 2>&1
     )
 )
@@ -21,46 +38,211 @@ if not defined BASEPY (
     )
 )
 :got_basepy
-if not defined BASEPY (
-    echo [é”™è¯¯] æ²¡æœ‰æ‰¾åˆ° Pythonã€‚
-    echo è¯·å…ˆå®‰è£… Python 3.13 64 ä½ï¼ˆhttps://www.python.org/downloads/windows/ï¼‰ï¼Œ
-    echo å®‰è£…æ—¶å‹¾é€‰ "Add Python to PATH"ï¼›è‹¥è£…åœ¨åˆ«å¤„ï¼Œå¯å…ˆæ‰§è¡Œï¼š
-    echo     set BASEPY=C:\path\to\python.exe
-    echo å†è¿è¡Œæœ¬è„šæœ¬ã€‚
-    pause
-    exit /b 1
-)
-echo åŸºç¡€è§£é‡Šå™¨ï¼š%BASEPY%
+if not defined BASEPY goto :install_python
+if not exist "%BASEPY%" goto :install_python
 
-if not exist ".venv\Scripts\python.exe" (
-    echo [1/3] åˆ›å»ºè™šæ‹Ÿç¯å¢ƒ ...
-    "%BASEPY%" -m venv .venv || goto :fail
+rem project requires Python 3.13 x64 (PySide6 6.9.2 / rapidocr 1.2.3)
+"%BASEPY%" -c "import sys" >nul 2>&1
+if errorlevel 1 goto :bad_python
+"%BASEPY%" -c "import sys;raise SystemExit(0 if sys.version_info[:2]==(3,13) and sys.maxsize>2**32 else 1)" >nul 2>&1
+if errorlevel 1 goto :wrong_python
+goto :have_python
+
+:bad_python
+echo.
+echo [ÌáÊ¾] ÕÒµ½µÄ Python ²»¿ÉÓÃ£º%BASEPY%
+set "BASEPY="
+goto :install_python
+
+:wrong_python
+echo.
+echo [ÌáÊ¾] ÕÒµ½µÄ Python ²»ÊÇ 3.13 64 Î»£º%BASEPY%
+echo        ÏîÄ¿ÒÀÀµËø¶¨ Python 3.13 x64£¬½«×Ô¶¯°²×° 3.13.9¡£
+set "BASEPY="
+goto :install_python
+
+:install_python
+echo.
+echo Ã»ÓĞÕÒµ½¿ÉÓÃµÄ Python 3.13 x64£¬×¼±¸×Ô¶¯°²×° Python %PY_VERSION% ...
+echo ÏÂÔØ£º%PY_URL%
+echo °²×°µ½£º%PY_TARGET% £¨½öµ±Ç°ÓÃ»§£¬²»ĞèÒª¹ÜÀíÔ±È¨ÏŞ£©
+if exist "%PY_INSTALLER%" (
+    for %%F in ("%PY_INSTALLER%") do if %%~zF LSS 10000000 del "%PY_INSTALLER%" >nul 2>&1
+)
+if not exist "%PY_INSTALLER%" goto :download_python
+goto :run_installer
+
+:download_python
+echo ÕıÔÚÏÂÔØ£¬ÇëÉÔºò£¨Ô¼ 28 MB£©...
+where curl >nul 2>&1
+if errorlevel 1 goto :download_ps
+curl.exe -L --fail --silent --show-error -o "%PY_INSTALLER%" "%PY_URL%"
+if errorlevel 1 goto :download_fail
+goto :check_installer
+
+:download_ps
+powershell -NoProfile -Command "Invoke-WebRequest -Uri '%PY_URL%' -OutFile '%PY_INSTALLER%'"
+if errorlevel 1 goto :download_fail
+
+:check_installer
+if not exist "%PY_INSTALLER%" goto :download_fail
+for %%F in ("%PY_INSTALLER%") do if %%~zF LSS 10000000 goto :download_fail
+
+:run_installer
+echo ÕıÔÚ¾²Ä¬°²×° Python£¬ÇëÉÔºò ...
+"%PY_INSTALLER%" /quiet InstallAllUsers=0 PrependPath=0 Include_test=0 Include_launcher=0 TargetDir="%PY_TARGET%"
+if errorlevel 1 goto :install_fail
+del "%PY_INSTALLER%" >nul 2>&1
+set "BASEPY=%PY_TARGET%\python.exe"
+if not exist "%BASEPY%" goto :install_fail
+"%BASEPY%" -c "import sys;raise SystemExit(0 if sys.version_info[:2]==(3,13) and sys.maxsize>2**32 else 1)" >nul 2>&1
+if errorlevel 1 goto :install_fail
+echo Python %PY_VERSION% °²×°Íê³É¡£
+
+:have_python
+echo.
+echo »ù´¡½âÊÍÆ÷£º%BASEPY%
+
+if exist ".venv\Scripts\python.exe" (
+    ".venv\Scripts\python.exe" -c "import sys;raise SystemExit(0 if sys.version_info[:2]==(3,13) and sys.maxsize>2**32 else 1)" >nul 2>&1
+    if errorlevel 1 (
+        echo [´íÎó] ÏÖÓĞ .venv ²»ÊÇ Python 3.13 64 Î»¡£
+        echo        Îª±ÜÃâÆÆ»µÒÑÓĞ»·¾³£¬½Å±¾²»»á×Ô¶¯É¾³ıËü¡£
+        echo        ÇëÏÈ°Ñ .venv ¸ÄÃû»òÉ¾³ı£¬ÔÙÖØĞÂÔËĞĞ setup.bat¡£
+        goto :fail
+    )
+    echo [1/6] ĞéÄâ»·¾³ÒÑ´æÔÚ£¬Ìø¹ı´´½¨
 ) else (
-    echo [1/3] è™šæ‹Ÿç¯å¢ƒå·²å­˜åœ¨ï¼Œè·³è¿‡
-)
-
-echo [2/3] å®‰è£…ä¾èµ–ï¼ˆæ¸…åæºï¼‰...
-".venv\Scripts\python.exe" -m pip install --disable-pip-version-check -i https://pypi.tuna.tsinghua.edu.cn/simple -r requirements.txt || goto :fail
-
-echo [3/3] è¡¥é½ python3.dll / python313.dll ...
-rem conda å»º venv æ—¶ä¸ä¼šå¤åˆ¶è¿™ä¸¤ä¸ª DLLï¼Œabi3 æ‰©å±•ä¼šæ‰¾ä¸åˆ° python3.dll
-for %%D in (python3.dll python313.dll) do (
-    if not exist ".venv\Scripts\%%D" (
-        for %%P in ("%BASEPY%") do copy /y "%%~dpP%%D" ".venv\Scripts\" >nul 2>&1
+    echo [1/6] ´´½¨ĞéÄâ»·¾³ .venv ...
+    "%BASEPY%" -m venv .venv
+    if errorlevel 1 (
+        echo [´íÎó] ´´½¨ .venv Ê§°Ü¡£ÇëÈ·ÈÏµ±Ç°Ä¿Â¼¿ÉĞ´£¬ÇÒ»ù´¡½âÊÍÆ÷ÍêÕû¡£
+        goto :fail
     )
 )
 
+echo [2/6] Éı¼¶ pip ...
+".venv\Scripts\python.exe" -m pip install --disable-pip-version-check --no-input --upgrade pip -i "%PIP_MIRROR%"
+if errorlevel 1 (
+    echo [ÌáÊ¾] ¾µÏñÔ´Éı¼¶ pip Ê§°Ü£¬¸ÄÓÃ¹Ù·½Ô´ÖØÊÔ ...
+    ".venv\Scripts\python.exe" -m pip install --disable-pip-version-check --no-input --upgrade pip
+    if errorlevel 1 (
+        echo [´íÎó] pip Éı¼¶Ê§°Ü¡£Çë¼ì²éÍøÂç»ò´úÀíºóÖØĞÂÔËĞĞ setup.bat¡£
+        goto :fail
+    )
+)
+
+if not exist "requirements.txt" (
+    echo [´íÎó] È±ÉÙ requirements.txt£¬ÇëÈ·ÈÏÔ´Âë°ü½âÑ¹ÍêÕû¡£
+    goto :fail
+)
+echo [3/6] °²×°ÒÀÀµ£¨Ê×´ÎÔ¼ĞèÊı·ÖÖÓ£©...
+".venv\Scripts\python.exe" -m pip install --disable-pip-version-check --no-input -i "%PIP_MIRROR%" -r requirements.txt
+if errorlevel 1 (
+    echo [ÌáÊ¾] ¾µÏñÔ´°²×°Ê§°Ü£¬¸ÄÓÃ¹Ù·½Ô´ÖØÊÔ ...
+    ".venv\Scripts\python.exe" -m pip install --disable-pip-version-check --no-input -r requirements.txt
+    if errorlevel 1 (
+        echo [´íÎó] ÒÀÀµ°²×°Ê§°Ü¡£Çë¼ì²éÍøÂç¡¢´úÀíºÍ´ÅÅÌ¿Õ¼äºóÖØĞÂÔËĞĞ setup.bat¡£
+        goto :fail
+    )
+)
+
+echo [4/6] ²¹Æë python3.dll / python313.dll ...
+rem conda venv does not copy these DLLs; abi3 extensions need python3.dll
+set "DLL_COPIED="
+for %%D in (python3.dll python313.dll) do (
+    if not exist ".venv\Scripts\%%D" (
+        for %%P in ("%BASEPY%") do copy /y "%%~dpP%%D" ".venv\Scripts\" >nul 2>&1
+        if exist ".venv\Scripts\%%D" set "DLL_COPIED=1"
+    )
+)
+if defined DLL_COPIED (
+    echo   ÒÑ´Ó»ù´¡½âÊÍÆ÷²¹ÆëÈ±Ê§ DLL
+) else (
+    echo   ÎŞĞè²¹Æë
+)
+if not exist ".venv\Scripts\python3.dll" (
+    echo [¾¯¸æ] Î´ÄÜ²¹Æë python3.dll£»ÈôĞ£Ñé±¨ PySide6 µ¼ÈëÊ§°Ü£¬Çë»»ÓÃ¹Ù·½ CPython 3.13 ºóÖØÊÔ¡£
+)
+
+echo [5/6] ³õÊ¼»¯ data/¡¢models/ ÓëÄ¬ÈÏÅäÖÃ ...
+if not exist "data" (
+    mkdir "data"
+    if errorlevel 1 (
+        echo [´íÎó] ´´½¨ data/ Ê§°Ü£¬ÇëÈ·ÈÏµ±Ç°Ä¿Â¼¿ÉĞ´¡£
+        goto :fail
+    )
+)
+if not exist "models" (
+    mkdir "models"
+    if errorlevel 1 (
+        echo [´íÎó] ´´½¨ models/ Ê§°Ü£¬ÇëÈ·ÈÏµ±Ç°Ä¿Â¼¿ÉĞ´¡£
+        goto :fail
+    )
+)
+if exist "settings.json" (
+    echo   settings.json ÒÑ´æÔÚ£¬±£ÁôÏÖÓĞÅäÖÃ
+) else (
+    if exist "settings.example.json" (
+        copy /y "settings.example.json" "settings.json" >nul
+        if errorlevel 1 (
+            echo [´íÎó] Éú³É settings.json Ê§°Ü£¬ÇëÈ·ÈÏµ±Ç°Ä¿Â¼¿ÉĞ´¡£
+            goto :fail
+        )
+        echo   ÒÑÉú³É settings.json£¨Ä¬ÈÏÅäÖÃ£¬¿ÉÔÚ½çÃæÀïĞŞ¸Ä£©
+    ) else (
+        echo [´íÎó] È±ÉÙ settings.example.json£¬ÎŞ·¨Éú³ÉÄ¬ÈÏÅäÖÃ¡£
+        goto :fail
+    )
+)
+
+echo [6/6] Ğ£Ñé¹Ø¼üÒÀÀµ ...
+if exist "tools\check_env.py" (
+    ".venv\Scripts\python.exe" "tools\check_env.py"
+    if errorlevel 1 goto :fail
+) else (
+    echo [¾¯¸æ] È±ÉÙ tools\check_env.py£¬Ö»Ğ£Ñé PySide6 ...
+    ".venv\Scripts\python.exe" -c "import PySide6; from PySide6.QtWidgets import QApplication; print('PySide6 OK', PySide6.__version__)"
+    if errorlevel 1 goto :fail
+)
+
 echo.
-echo éªŒè¯ PySide6 ...
-".venv\Scripts\python.exe" -c "from PySide6.QtWidgets import QApplication; import PySide6; print('PySide6 OK', PySide6.__version__)" || goto :fail
+echo ============================================================
+echo »·¾³¾ÍĞ÷¡£
+echo   Python  : %BASEPY%
+echo   ĞéÄâ»·¾³: %CD%\.venv
+echo   ÅäÖÃ    : %CD%\settings.json
 echo.
-echo ç¯å¢ƒå°±ç»ªï¼ŒåŒå‡» run.bat å¯åŠ¨ã€‚
-echo é¦–æ¬¡ä½¿ç”¨è¯·åˆ°ã€Œæ¨¡å‹ã€é¡µä¸‹è½½ä¸€ä¸ªç¿»è¯‘æ¨¡å‹ï¼ˆæ¨è OPUS-MT int8ï¼Œ123 MBï¼‰ã€‚
+echo Ä£ĞÍ²»»áËæÔ´Âë°ü×Ô¶¯ÏÂÔØ£º
+echo   1) Æô¶¯ºóÔÚ¡¸Ä£ĞÍ¡¹Ò³Ñ¡Ôñ²¢ÏÂÔØ£¨ÍÆ¼ö OPUS-MT int8£¬Ô¼ 123 MB£©
+echo   2) »òÊÖ¶¯·Åµ½ %LOCALAPPDATA%\transE\models\ ÏÂ£¨°´ÀàĞÍ/Ä£ĞÍ ID ½¨Ä¿Â¼£©
+echo      Ò²¿ÉÒÔÓÃ»·¾³±äÁ¿ TRANSE_MODELS_DIR Ö¸Ïò×Ô¶¨ÒåÄ£ĞÍÄ¿Â¼
+echo ============================================================
+
+if defined RUN_AFTER (
+    echo.
+    echo Æô¶¯ transE ...
+    start "" "%~dp0.venv\Scripts\pythonw.exe" -m app
+    exit /b 0
+)
+
+echo.
+echo ÈÕ³£Æô¶¯£ºË«»÷ run.bat£»»òÕßÔËĞĞ setup.bat --run
 pause
 exit /b 0
 
+:download_fail
+echo [´íÎó] Python ÏÂÔØÊ§°Ü¡£Çë¼ì²éÍøÂçºóÖØÊÔ£¬»òÊÖ¶¯°²×° Python 3.13 64 Î»¡£
+echo        Ò²¿ÉÏÈÖ´ĞĞ set BASEPY=C:\path\to\python.exe Ö¸¶¨ÒÑÓĞ½âÊÍÆ÷¡£
+del "%PY_INSTALLER%" >nul 2>&1
+goto :fail
+
+:install_fail
+echo [´íÎó] Python ¾²Ä¬°²×°Ê§°Ü¡£ÇëÊÖ¶¯°²×° Python 3.13 64 Î»ºóÖØÅÜ±¾½Å±¾¡£
+goto :fail
+
 :fail
 echo.
-echo [å¤±è´¥] ä¸Šé¢æœ‰æŠ¥é”™ï¼Œç¯å¢ƒæœªå°±ç»ªã€‚
+echo [Ê§°Ü] »·¾³Î´¾ÍĞ÷¡£Çë¸ù¾İÉÏÃæµÄ±¨´í´¦ÀíºóÖØĞÂÔËĞĞ setup.bat¡£
 pause
 exit /b 1

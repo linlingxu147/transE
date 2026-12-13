@@ -6,16 +6,19 @@
 from __future__ import annotations
 
 from PySide6.QtCore import QRectF, Qt, QTimer
-from PySide6.QtGui import QColor, QFont, QFontMetricsF, QGuiApplication, QPainter
+from PySide6.QtGui import QColor, QCursor, QFont, QFontMetricsF, QGuiApplication, QPainter
 from PySide6.QtWidgets import QWidget
 
 from . import win32
-from .ui_kit import ACCENT, INK, INK_DIM, INK_FAINT, LINE
+from .ui_kit import ACCENT, INK, INK_DIM, INK_FAINT, SLIP_LINE
 
-WIDTH = 820          # 逻辑像素；再宽就压到游戏小地图了
-PAD_X = 22
-PAD_Y = 12
+WIDTH = 880          # 最宽 880：再宽就压到游戏小地图了
+PAD_X = 16
+PAD_Y = 10
 GAP = 5
+LINE_H = 30          # 译文行高 20/30
+MAX_TGT_LINES = 2
+BOTTOM = 64          # 距底 64
 HIDE_AFTER_MS = 9000
 
 
@@ -41,7 +44,7 @@ class SubtitleBar(QWidget):
         self._protected = False
 
         self._f_src = QFont("Microsoft YaHei UI")
-        self._f_src.setPixelSize(13)
+        self._f_src.setPixelSize(11)
         self._f_tgt = QFont("Microsoft YaHei UI")
         self._f_tgt.setPixelSize(20)
         self._f_note = QFont("Consolas")
@@ -88,17 +91,20 @@ class SubtitleBar(QWidget):
     def _relayout(self) -> None:
         inner = WIDTH - 2 * PAD_X
         h_src = self._wrap_h(self._f_src, self._src, inner)
-        h_tgt = self._wrap_h(self._f_tgt, self._tgt, inner)
+        # 译文最多两行：多出来的不撑高字幕条，否则会盖住半个画面
+        h_tgt = min(self._wrap_h(self._f_tgt, self._tgt, inner),
+                    MAX_TGT_LINES * LINE_H) if self._tgt else 0.0
         h_note = self._wrap_h(self._f_note, self._note, inner) if self._note else 0.0
         height = int(PAD_Y * 2 + h_src + (GAP + h_tgt if h_tgt else 0)
                      + (GAP + h_note if h_note else 0)) + 2
-        height = max(64, min(height, 260))
+        height = max(56, min(height, 220))
         self.setFixedSize(WIDTH, height)
-        scr = QGuiApplication.primaryScreen()
+        scr = (QGuiApplication.screenAt(QCursor.pos()) or
+               QGuiApplication.primaryScreen())
         if scr is not None:
             g = scr.availableGeometry()
             x = g.x() + (g.width() - WIDTH) // 2
-            y = g.y() + g.height() - height - 92
+            y = g.y() + g.height() - height - BOTTOM
             self.move(x, y)
 
     def showEvent(self, event):  # noqa: N802
@@ -116,14 +122,16 @@ class SubtitleBar(QWidget):
         p.setRenderHint(QPainter.Antialiasing, True)
         p.setRenderHint(QPainter.TextAntialiasing, True)
         r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        p.setPen(QColor(LINE))
-        p.setBrush(QColor(13, 15, 19, 232))
-        p.drawRoundedRect(r, 12, 12)
+        # 字幕条是贴条系统的例外：贴底、横跨画面，用冷炭 88% 读作「字幕带」，
+        # 不做成可拖动的纸条，所以只有它是冷底 + 暖边。
+        p.setPen(QColor(SLIP_LINE))
+        p.setBrush(QColor(13, 15, 19, 224))
+        p.drawRoundedRect(r, 10, 10)
 
         if self._listening:
             p.setPen(Qt.NoPen)
             p.setBrush(QColor(ACCENT))
-            p.drawEllipse(QRectF(11, 14, 6, 6))
+            p.drawEllipse(QRectF(9, 13, 6, 6))
 
         x = PAD_X + (12 if self._listening else 0)
         w = self.width() - x - PAD_X
@@ -137,7 +145,7 @@ class SubtitleBar(QWidget):
         if self._tgt:
             p.setFont(self._f_tgt)
             p.setPen(QColor(INK))
-            h = self._wrap_h(self._f_tgt, self._tgt, w)
+            h = min(self._wrap_h(self._f_tgt, self._tgt, w), MAX_TGT_LINES * LINE_H)
             p.drawText(QRectF(x, y, w, h), int(Qt.AlignLeft | Qt.TextWordWrap), self._tgt)
             y += h + GAP
         if self._note:

@@ -144,8 +144,12 @@
   const waiting = new Map();              // key → 同批等待的段（去重合并）
   let inflight = 0;
   let flushTimer = 0;
+  let retryTimer = 0;
   let rescanTimer = 0;
   let failures = 0;
+  // 单次翻译请求的等待上限：本地服务正常时最慢也在几秒内，15 秒不回包
+  // 基本就是通道断了（后台被回收 / 扩展重载 / 桥接卡死）。
+  const REQUEST_TIMEOUT_MS = 15000;
   let mo = null, io = null, spaTimer = 0;
   let observed = new WeakSet();
   const unitsByEl = new Map();
@@ -337,7 +341,14 @@
 
   function flush() {
     flushTimer = 0;
-    if (!enabled || inflight >= 2 || queue.length === 0) return;
+    if (!enabled || queue.length === 0) return;
+    if (inflight >= 2) {
+      // 并发满了。正常会由在飞请求的完成回调再 flush 一次，但那依赖对方
+      // 一定回包——扩展重载后老页面的 sendMessage 回调永远不会来。这里
+      // 重新排一次，加上下面的看门狗，队列不会因为并发占满而静止。
+      flushSoon();
+      return;
+    }
     queue.sort((a, b) => (b.unit.hot ? 1 : 0) - (a.unit.hot ? 1 : 0));
     const keys = [];
     while (queue.length && keys.length < 24) {
@@ -350,7 +361,13 @@
     inflight++;
     stats.requests++;
     const texts = keys.map((k) => waiting.get(k)[0].text);
-    msg({ type: "translate", texts, target: settings.target }).then((resp) => {
+    // 只结算一次：真实回包与看门狗抢同一个 settled。
+    let settled = false;
+    let watchdog = 0;
+    const settle = (resp) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(watchdog);
       inflight--;
       if (!resp || !resp.ok || !Array.isArray(resp.results)) {
         failures++;
@@ -360,6 +377,7 @@
           for (const e of es) if (e.unit.results[e.idx] === undefined) queue.push(e);
         }
         onError(resp && resp.error);
+        scheduleRetry();
         return;
       }
       failures = 0;
@@ -379,7 +397,21 @@
       });
       updateToast();
       if (queue.length) flushSoon();
-    });
+    };
+    // 看门狗：后台/桥接 15 秒不回包就按失败处理。扩展被重载或更新后，
+    // 老页面里的 content script 还活着，但 sendMessage 的回调再也不会来——
+    // 没有这一道，inflight 会永久占住 2 个并发位，译文停在半译且无任何提示。
+    watchdog = setTimeout(() => settle(null), REQUEST_TIMEOUT_MS);
+    msg({ type: "translate", texts, target: settings.target }).then(settle);
+  }
+
+  // 桥接掉线/超时之后必须自己回来：失败分支只把条目放回队列，下一次 flush
+  // 原本要靠 MutationObserver 或 SPA 换页触发——页面静止时这两个都不会发生，
+  // 译文就永远停在"半译"。退避是为了别在桌面版没开时每 220ms 打一次请求。
+  function scheduleRetry() {
+    if (retryTimer) return;
+    const wait = Math.min(30000, 800 * Math.pow(2, Math.min(failures - 1, 5)));
+    retryTimer = setTimeout(() => { retryTimer = 0; flushSoon(); }, wait);
   }
 
   function onError(err) {
@@ -559,6 +591,8 @@
     clearTimeout(rescanTimer);
     clearTimeout(flushTimer);
     flushTimer = 0;
+    clearTimeout(retryTimer);
+    retryTimer = 0;
   }
 
   // ---------------- 开关 ----------------

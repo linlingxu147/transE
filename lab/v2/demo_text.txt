@@ -1,0 +1,21 @@
+Application Settings
+
+General
+Open settings file
+Save changes automatically
+Apply filters on startup
+Restore defaults
+
+Audio
+Master volume
+Mute when window loses focus
+Output device
+
+Display
+Graphics quality
+Press ESC to resume
+Enable vertical sync
+
+Reading
+The quick brown fox jumps over the lazy dog. A small paragraph of English text
+that should be translated in place, keeping the original layout and style.

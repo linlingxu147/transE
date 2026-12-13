@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>transE Lab · canvas-only text</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #0d0f13; }
+  body { display: grid; place-items: center; font-family: "Segoe UI", sans-serif; }
+  canvas { border: 1px solid #2a313d; border-radius: 12px; }
+</style>
+</head>
+<body>
+<canvas id="scene" width="1200" height="620" aria-label="text rendered only as pixels"></canvas>
+<script>
+  const c = document.getElementById('scene');
+  const g = c.getContext('2d');
+  g.fillStyle = '#151920'; g.fillRect(0, 0, c.width, c.height);
+  g.fillStyle = '#CE4A32'; g.font = '600 20px "Segoe UI"';
+  g.fillText('PIXELS ONLY · NO ACCESSIBILITY TREE', 64, 74);
+  g.fillStyle = '#E4E8EF'; g.font = '600 44px "Segoe UI"';
+  g.fillText('A picture of a paragraph.', 64, 150);
+  g.fillStyle = '#B7C0CE'; g.font = '28px "Segoe UI"';
+  const lines = [
+    'This sentence is painted into a canvas. There is no text node,',
+    'no UI Automation range, and no DOM for the reader to borrow.',
+    'The fallback is Windows.Media.Ocr: capture a thin band around',
+    'the pointer, recognize it in about six milliseconds, and place',
+    'the translation in the same quiet card. The pixels never move.'
+  ];
+  lines.forEach((line, i) => g.fillText(line, 64, 230 + i * 54));
+  g.fillStyle = '#8B94A3'; g.font = '20px "Segoe UI"';
+  g.fillText('Hover any line. The badge should say OCR, not UIA.', 64, 560);
+</script>
+</body>
+</html>

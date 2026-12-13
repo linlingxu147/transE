@@ -71,6 +71,8 @@ user32.SendInput.restype = wintypes.UINT
 user32.GetForegroundWindow.restype = wintypes.HWND
 user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
 user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+user32.IsWindow.argtypes = [wintypes.HWND]
+user32.IsWindow.restype = wintypes.BOOL
 user32.SetForegroundWindow.argtypes = [wintypes.HWND]
 user32.SetForegroundWindow.restype = wintypes.BOOL
 user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
@@ -109,6 +111,12 @@ def foreground_hwnd() -> int:
 def foreground_pid() -> int:
     pid = wintypes.DWORD()
     user32.GetWindowThreadProcessId(user32.GetForegroundWindow(), ctypes.byref(pid))
+    return int(pid.value)
+
+
+def window_pid(hwnd: int) -> int:
+    pid = wintypes.DWORD()
+    user32.GetWindowThreadProcessId(wintypes.HWND(int(hwnd)), ctypes.byref(pid))
     return int(pid.value)
 
 
@@ -174,10 +182,14 @@ def _set_clipboard(text: str) -> bool:
             return False
         ptr = kernel32.GlobalLock(handle)
         if not ptr:
+            kernel32.GlobalFree(handle)      # 锁不上也得把这块还回去
             return False
         ctypes.memmove(ptr, data, len(data))
         kernel32.GlobalUnlock(handle)
-        return bool(user32.SetClipboardData(CF_UNICODETEXT, handle))
+        if user32.SetClipboardData(CF_UNICODETEXT, handle):
+            return True                     # 所有权已交给剪贴板，不能再 free
+        kernel32.GlobalFree(handle)          # 剪贴板没收下，所有权还在我们手里
+        return False
     finally:
         user32.CloseClipboard()
 
@@ -198,17 +210,27 @@ def paste_text(text: str, enter: bool = False, settle: float = 0.08) -> bool:
 
 def deliver(text: str, mode: str = "type", enter: bool = False,
             hwnd: int | None = None, delay: float = 0.004,
-            allow_self: bool = False) -> tuple[bool, str]:
+            allow_self: bool = False,
+            expect_pid: int | None = None) -> tuple[bool, str]:
     """把 text 打到目标窗口。返回 (是否成功, 说明)。
 
     hwnd 为空表示打在当前前台窗口——但前台是本程序时直接放弃：
     往自己的设置面板里打字没有任何意义，还容易误触按钮。
+
+    expect_pid 是选窗口时记下的进程号。HWND 会被系统回收给别的进程，
+    句柄还在、窗口却换了主人——打错窗口比不输出严重得多，所以交付前
+    重新核对一遍。
     """
     text = (text or "").strip()
     if not text:
         return False, "没有可输出的译文"
     if hwnd:
-        if not focus(int(hwnd)):
+        target = int(hwnd)
+        if not user32.IsWindow(wintypes.HWND(target)):
+            return False, "目标窗口已关闭，请重新选择"
+        if expect_pid and window_pid(target) != int(expect_pid):
+            return False, "目标窗口句柄已被系统回收，请重新选择"
+        if not focus(target):
             return False, "目标窗口没能切到前台"
     if not allow_self and foreground_pid() == os.getpid():
         return False, "焦点在本程序，已跳过输入"

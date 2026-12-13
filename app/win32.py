@@ -52,6 +52,8 @@ user32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
 user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND,
                                             ctypes.POINTER(wintypes.DWORD)]
 user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+user32.WindowFromPoint.restype = wintypes.HWND
+user32.WindowFromPoint.argtypes = [wintypes.POINT]
 
 
 class BITMAPINFOHEADER(ctypes.Structure):
@@ -197,26 +199,38 @@ class ScreenCapturer:
             raise ValueError("capture size must be positive")
         self.width, self.height = width, height
         self._hwnd = hwnd
-        self._hdc_screen = user32.GetDC(None)
-        self._hdc_mem = gdi32.CreateCompatibleDC(self._hdc_screen)
-        bmi = BITMAPINFO()
-        bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
-        bmi.bmiHeader.biWidth = width
-        bmi.bmiHeader.biHeight = -height  # 负数 = 自上而下
-        bmi.bmiHeader.biPlanes = 1
-        bmi.bmiHeader.biBitCount = 32
-        bmi.bmiHeader.biCompression = BI_RGB
-        self._ppv = ctypes.c_void_p()
-        self._hbmp = gdi32.CreateDIBSection(
-            self._hdc_screen, ctypes.byref(bmi), DIB_RGB_COLORS,
-            ctypes.byref(self._ppv), None, 0,
-        )
-        if not self._hbmp:
-            raise OSError("CreateDIBSection failed")
-        self._old_obj = gdi32.SelectObject(self._hdc_mem, self._hbmp)
+        # 先把句柄与关闭标记摆好：中途失败时 close()（含 __del__）才知道有
+        # 什么要还，否则已拿到的 DC 会一路泄漏到进程结束。
         self._closed = False
-        self._buf = (ctypes.c_ubyte * (width * height * 4)).from_address(self._ppv.value)
-        self._arr = np.ctypeslib.as_array(self._buf).reshape(height, width, 4)
+        self._hdc_screen = None
+        self._hdc_mem = None
+        self._hbmp = None
+        self._old_obj = None
+        self._buf = None
+        self._arr = None
+        try:
+            self._hdc_screen = user32.GetDC(None)
+            self._hdc_mem = gdi32.CreateCompatibleDC(self._hdc_screen)
+            bmi = BITMAPINFO()
+            bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+            bmi.bmiHeader.biWidth = width
+            bmi.bmiHeader.biHeight = -height  # 负数 = 自上而下
+            bmi.bmiHeader.biPlanes = 1
+            bmi.bmiHeader.biBitCount = 32
+            bmi.bmiHeader.biCompression = BI_RGB
+            self._ppv = ctypes.c_void_p()
+            self._hbmp = gdi32.CreateDIBSection(
+                self._hdc_screen, ctypes.byref(bmi), DIB_RGB_COLORS,
+                ctypes.byref(self._ppv), None, 0,
+            )
+            if not self._hbmp:
+                raise OSError("CreateDIBSection failed")
+            self._old_obj = gdi32.SelectObject(self._hdc_mem, self._hbmp)
+            self._buf = (ctypes.c_ubyte * (width * height * 4)).from_address(self._ppv.value)
+            self._arr = np.ctypeslib.as_array(self._buf).reshape(height, width, 4)
+        except BaseException:
+            self.close()
+            raise
 
     def _is_blank(self) -> bool:
         sample = self._arr[::8, ::8, :3]
@@ -242,12 +256,19 @@ class ScreenCapturer:
         self._closed = True
         try:
             # 先把旧对象选回 DC，再删位图；直接删仍被选中的 GDI 对象会泄漏。
-            gdi32.SelectObject(self._hdc_mem, self._old_obj)
-            gdi32.DeleteObject(self._hbmp)
-            gdi32.DeleteDC(self._hdc_mem)
-            user32.ReleaseDC(None, self._hdc_screen)
+            if self._hdc_mem and self._old_obj:
+                gdi32.SelectObject(self._hdc_mem, self._old_obj)
+            if self._hbmp:
+                gdi32.DeleteObject(self._hbmp)
+            if self._hdc_mem:
+                gdi32.DeleteDC(self._hdc_mem)
+            if self._hdc_screen:
+                user32.ReleaseDC(None, self._hdc_screen)
         except Exception:
             pass
+        finally:
+            self._hdc_screen = self._hdc_mem = None
+            self._hbmp = self._old_obj = None
 
     def __del__(self):
         self.close()
