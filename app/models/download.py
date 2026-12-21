@@ -169,7 +169,8 @@ def remove_model(spec: ModelSpec) -> None:
     if spec.builtin:
         raise ValueError("内置模型不能删除")
     if spec.dir.is_dir():
-        shutil.rmtree(spec.dir, ignore_errors=True)
+        # 不吞错：删不干净（文件被占用/权限）要抛回调用方，界面才能如实报失败
+        shutil.rmtree(spec.dir)
 
 
 def disk_usage() -> dict:

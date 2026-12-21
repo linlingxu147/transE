@@ -6,8 +6,10 @@
 """
 from __future__ import annotations
 
+import os
 import re
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from .docparse import IMAGE_EXTS
@@ -23,6 +25,27 @@ _CJK_TEXT = re.compile(r"[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]")
 
 class Cancelled(Exception):
     """用户点停止。"""
+
+
+@contextmanager
+def _atomic_output(out: Path):
+    """先写同目录临时文件、成功后再 os.replace。
+
+    文件翻译在后台线程跑，用户关窗或进程被杀时如果直接写目标路径，留下的
+    是半截 docx/pdf/png（还可能被当成"已完成"）。临时文件保留原扩展名，
+    PyMuPDF 按扩展名判断保存格式，`.part` 不能顶掉 `.pdf/.png`。
+    """
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(f"{out.stem}.part{out.suffix}")
+    try:
+        yield tmp
+        os.replace(tmp, out)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def kind_of(path: str | Path) -> str:
@@ -186,7 +209,8 @@ def _translate_docx(src: Path, out: Path, service, target: str,
             runs[0].text = translated
             for r in runs[1:]:
                 r.text = ""
-    doc.save(str(out))
+    with _atomic_output(out) as tmp:
+        doc.save(str(tmp))
     return {"segments": len(texts), "paragraphs": len(records)}
 
 
@@ -216,8 +240,9 @@ def _translate_plain(src: Path, out: Path, service, target: str,
         nl = "\r\n" if lines[i].endswith("\r\n") else "\n" if lines[i].endswith("\n") else ""
         lines[i] = body + nl
     # newline=""：按原文行尾原样写回，别让 Windows 的换行翻译把 \r\n 变成 \r\r\n
-    with out.open("w", encoding="utf-8", newline="") as f:
-        f.write("".join(lines))
+    with _atomic_output(out) as tmp:
+        with tmp.open("w", encoding="utf-8", newline="") as f:
+            f.write("".join(lines))
     return {"segments": len(flat), "paragraphs": len(idxs)}
 
 
@@ -441,8 +466,8 @@ def translate_pdf(src: str | Path, out: str | Path, service, target: str,
             for table in info.tables:
                 _draw_table_grid(page, table)
 
-        out.parent.mkdir(parents=True, exist_ok=True)
-        doc.save(str(out), garbage=3, deflate=True)
+        with _atomic_output(out) as tmp:
+            doc.save(str(tmp), garbage=3, deflate=True)
     finally:
         doc.close()
 
@@ -494,8 +519,8 @@ def translate_image(src: str | Path, out: str | Path, service, target: str,
             _draw_table_grid(page, table)
 
         pix = page.get_pixmap(matrix=pymupdf.Matrix(1, 1), alpha=False)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        pix.save(str(out))
+        with _atomic_output(out) as tmp:
+            pix.save(str(tmp))
     finally:
         doc.close()
 

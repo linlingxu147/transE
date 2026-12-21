@@ -153,13 +153,30 @@ class TextSnapshot:
     detail: str = ""
 
 
-def _configure_comtypes() -> None:
-    """comtypes 在首次 GetModule 时生成包装模块，必须指向可写目录。"""
+def configure_comtypes() -> None:
+    """comtypes 的 UIA 包装模块：强制走可写目录，并压过 vendor 里的旧副本。
+
+    系统更新改过 UIAutomationCore.dll 的 mtime 后，仓库 vendor 里的旧包装会被
+    comtypes 的 _check_version 判过期（ImportError: Typelib different than
+    module）。GetModule 本会自动重新生成到 gen_dir（data/comtypes），但 comtypes
+    自己的 _my_import 只把 gen_dir 追加在 comtypes.gen.__path__ 末尾，永远先命中
+    vendor 里的旧文件。这里把它插到最前，重新生成的那份才会真的生效。
+    悬停取词（uiautomation）与事件通道（uia_events）共用这一处。
+    """
     try:
         import comtypes.client
+        import comtypes.gen as gen_pkg
         gen = DATA / "comtypes"
         gen.mkdir(parents=True, exist_ok=True)
-        comtypes.client.gen_dir = str(gen)
+        gen_path = str(gen)
+        comtypes.client.gen_dir = gen_path
+        path = gen_pkg.__path__
+        if gen_path in path:
+            if path[0] != gen_path:
+                path.remove(gen_path)
+                path.insert(0, gen_path)
+        else:
+            path.insert(0, gen_path)
     except Exception:
         pass
 
@@ -172,7 +189,7 @@ class UiaTextReader:
     """
 
     def __init__(self) -> None:
-        _configure_comtypes()
+        configure_comtypes()
         import uiautomation as auto
         self.auto = auto
         auto.SetGlobalSearchTimeout(0.35)

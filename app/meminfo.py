@@ -37,7 +37,3 @@ def avail_commit_mb() -> int:
     except Exception:
         return 1 << 20
     return int(st.ullAvailPageFile // (1024 * 1024))
-
-
-def enough(need_mb: int) -> bool:
-    return avail_commit_mb() >= need_mb

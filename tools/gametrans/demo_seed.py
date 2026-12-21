@@ -40,6 +40,47 @@ Cast
 OK
 """
 
+PO_SAMPLE = '''msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\\n"
+
+msgctxt "menu"
+msgid "New Game"
+msgstr ""
+
+msgid "Gold: {0}"
+msgstr ""
+'''
+
+XML_SAMPLE = '''<resources>
+  <string name="app_name">Ashen Vale</string>
+  <string name="start">Start Game</string>
+</resources>
+'''
+
+YAML_SAMPLE = '''menu:
+  start: "Start Game"
+  quit: Quit Game
+  gold: "Gold: {0}"
+'''
+
+INI_SAMPLE = '''[Menu]
+Start=Start Game
+Quit = Quit Game
+Gold=Gold: {0}
+'''
+
+LUA_SAMPLE = '''local L = {
+  start = "Start Game",
+  ["quit"] = "Quit Game",
+  gold = "Gold: {0}",
+}
+'''
+
+STRINGS_SAMPLE = '''"Start Game" = "Start Game";
+"Gold" = "Gold: %@";
+'''
+
 
 def seed(target: str | Path) -> Path:
     root = Path(target)
@@ -51,6 +92,13 @@ def seed(target: str | Path) -> Path:
         json.dumps(SYSTEM, ensure_ascii=False, indent=2), encoding="utf-8")
     (root / "loc" / "strings.csv").write_text(CSV, encoding="utf-8")
     (root / "loc" / "dialogue.txt").write_text(DIALOGUE, encoding="utf-8")
+    # 新增格式样本：gettext / XML / YAML / INI / Lua / Apple .strings
+    (root / "loc" / "messages.po").write_text(PO_SAMPLE, encoding="utf-8")
+    (root / "loc" / "strings.xml").write_text(XML_SAMPLE, encoding="utf-8")
+    (root / "loc" / "ui.yaml").write_text(YAML_SAMPLE, encoding="utf-8")
+    (root / "loc" / "config.ini").write_text(INI_SAMPLE, encoding="utf-8")
+    (root / "loc" / "lang.lua").write_text(LUA_SAMPLE, encoding="utf-8")
+    (root / "loc" / "Localizable.strings").write_text(STRINGS_SAMPLE, encoding="utf-8")
     # 二进制格式样本：RPG Maker Marshal 地图 + Unreal locres
     from .adapters.locres import serialize
     from .adapters.marshal_rb import dumps

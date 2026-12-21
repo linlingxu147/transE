@@ -71,6 +71,29 @@ def main() -> int:
         except Exception as exc:
             fails.append(f"import {name} 失败：{type(exc).__name__}: {exc}")
 
+    # UIA 实时探针：光 import 成功看不出问题——comtypes 包装过期要等第一次
+    # GetModule 才报 "Typelib different than module"，这里真建一次 UIA 对象验证。
+    try:
+        from app.uia_text import configure_comtypes
+
+        configure_comtypes()
+        import comtypes.client
+
+        uia_mod = comtypes.client.GetModule("UIAutomationCore.dll")
+        uia = comtypes.client.CreateObject(
+            uia_mod.CUIAutomation, interface=uia_mod.IUIAutomation)
+        walker = uia.ControlViewWalker
+        child = walker.GetFirstChildElement(uia.GetRootElement())
+        count = 0
+        while child and count < 200:        # 末尾返回的是空指针对象，靠真值判停
+            count += 1
+            child = walker.GetNextSiblingElement(child)
+        print(f"  [OK] UI Automation 实时探针（顶层窗口 {count} 个）")
+        if count == 0:
+            fails.append("UI Automation 实时探针没枚举到任何顶层窗口")
+    except Exception as exc:
+        fails.append(f"UI Automation 不可用：{type(exc).__name__}: {exc}")
+
     for name in ("data", "models"):
         path = ROOT / name
         try:

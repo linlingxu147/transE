@@ -9,9 +9,12 @@ from __future__ import annotations
 
 import csv
 import io
+import os
 import sys
 import unittest
 from pathlib import Path
+
+import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -141,15 +144,66 @@ class TestChannelPolicy(unittest.TestCase):
     def test_table_uses_dense_lane(self):
         self.assertEqual(initial_channel("table"), "dense")
 
-    def test_translate_and_explain_start_fast(self):
+    def test_translate_and_inplace_start_fast(self):
         self.assertEqual(initial_channel("translate"), "fast")
-        self.assertEqual(initial_channel("explain"), "fast")
+        self.assertEqual(initial_channel("inplace"), "fast")
 
     def test_fast_lane_empty(self):
         line = OcrLine("hello", (0, 0, 50, 12))
         self.assertTrue(fast_lane_empty([], ""))
         self.assertTrue(fast_lane_empty([], "text"))
         self.assertFalse(fast_lane_empty([line], "hello"))
+
+
+class TestInplaceRender(unittest.TestCase):
+    """原位翻译：在选区底图副本上把原文换成译文，长宽不变、块外不动。"""
+
+    @classmethod
+    def setUpClass(cls):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+        cls.app = QApplication.instance() or QApplication([])
+
+    @staticmethod
+    def _canvas():
+        arr = np.full((80, 240, 4), 245, np.uint8)
+        arr[:, :, 3] = 255
+        arr[24:52:4, 20:220, :3] = 30      # 四条深色“文字”横纹
+        return arr
+
+    def test_explain_removed_and_inplace_registered(self):
+        from app.lens import MODES
+        modes = dict(MODES)
+        self.assertNotIn("explain", modes)
+        self.assertEqual(modes.get("inplace"), "原位翻译")
+
+    def test_render_replaces_text_and_keeps_outside_pixels(self):
+        from app.lens import qimage_bgra, render_inplace
+        from app.vision import TextBlock
+        arr = self._canvas()
+        blk = TextBlock(rect=(12, 16, 216, 48), text="Hello world")
+        img, drawn = render_inplace(arr, [blk], ["你好世界"])
+        self.assertEqual(drawn, 1)
+        self.assertEqual((img.width(), img.height()), (240, 80))
+        out = qimage_bgra(img)
+        self.assertFalse(np.array_equal(out[16:64, 12:228, :3],
+                                        arr[16:64, 12:228, :3]),
+                         "块内像素应被底衬/译文改写")
+        self.assertTrue(np.array_equal(out[70:, :, :3], arr[70:, :, :3]),
+                        "块外底部像素不应被改动")
+        self.assertTrue(np.array_equal(out[:, 236:, :3], arr[:, 236:, :3]),
+                        "块外右侧像素不应被改动")
+
+    def test_same_text_or_empty_translation_is_skipped(self):
+        from app.lens import qimage_bgra, render_inplace
+        from app.vision import TextBlock
+        arr = self._canvas()
+        blk = TextBlock(rect=(12, 16, 216, 48), text="Hello")
+        img, drawn = render_inplace(arr, [blk], ["Hello"])
+        self.assertEqual(drawn, 0)
+        self.assertTrue(np.array_equal(qimage_bgra(img)[:, :, :3], arr[:, :, :3]))
+        _img2, drawn2 = render_inplace(arr, [blk], ["   "])
+        self.assertEqual(drawn2, 0)
 
 
 if __name__ == "__main__":

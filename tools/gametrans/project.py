@@ -26,7 +26,10 @@ SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "backup", "patch"}
 DEFAULT_INCLUDE = ("*.json", "*.csv", "*.tsv", "*.txt", "*.strings", "*.lang",
                    "*.rxdata", "*.rvdata", "*.rvdata2", "*.locres",
                    "*.png", "*.jpg", "*.jpeg", "*.bmp", "*.webp",
-                   "*.rpy")
+                   "*.rpy",
+                   # 新增：gettext / XML / YAML / INI / Lua / Apple .strings
+                   "*.po", "*.pot", "*.xml", "*.resx",
+                   "*.yaml", "*.yml", "*.ini", "*.cfg", "*.conf", "*.lua")
 
 # JSONL 必须按 "\n" 切，不能用 str.splitlines()：真实游戏里存在 \x85 / \u2028
 # 这类字符（Ruby 字符串的 NEL、行分隔符），splitlines 会把一条记录劈成两半。
@@ -174,8 +177,12 @@ class Project:
 
     # ----------------------------------------------------------- extract
     def extract(self, include=DEFAULT_INCLUDE, excludes=()) -> list[Unit]:
+        from .encoding import describe, read_text as read_text_detected
+
         units: list[Unit] = []
-        skipped: list[str] = []
+        skipped: list[str] = []          # 解析失败：文件命中了适配器但读崩
+        skipped_no_adapter: list[str] = []  # 扩展名在 include 内但没有适配器
+        file_rows: list[tuple[str, str, int, str]] = []  # (rel, adapter, units, encoding)
         files = 0
         for p in sorted(self.root.rglob("*")):
             if not p.is_file():
@@ -189,6 +196,7 @@ class Project:
                 continue
             adapter = pick(p)
             if adapter is None:
+                skipped_no_adapter.append(p.relative_to(self.root).as_posix())
                 continue
             rel = p.relative_to(self.root).as_posix()
             try:
@@ -196,14 +204,63 @@ class Project:
             except Exception as e:                      # 单个文件坏掉不影响整包
                 skipped.append(f"{rel}: {type(e).__name__}: {e}")
                 continue
+            # 识别到的编码写入报告：乱码排查的第一手线索
+            enc = ""
+            if adapter.name not in ("marshal", "locres", "texture"):
+                try:
+                    enc = describe(read_text_detected(p))
+                except Exception:
+                    enc = "编码探测失败"
+            file_rows.append((rel, adapter.name, len(got), enc))
             if got:
                 files += 1
                 units.extend(got)
         save_units(units, self.work / "units.jsonl")
         self._log(f"抽取完成：{files} 个文件，{human(len(units))} 条文本单元")
         for s in skipped[:10]:
-            self._log(f"  跳过 {s}")
+            self._log(f"  跳过（解析失败）{s}")
+        if len(skipped) > 10:
+            self._log(f"  ……另有 {len(skipped) - 10} 条解析失败，详见 extract-report.md")
+        if skipped_no_adapter:
+            self._log(f"  另有 {len(skipped_no_adapter)} 个文件无对应适配器（详见 extract-report.md）")
+        self._write_extract_report(file_rows, skipped, skipped_no_adapter,
+                                   len(units))
         return units
+
+    def _write_extract_report(self, file_rows, skipped, skipped_no_adapter,
+                              total_units: int) -> None:
+        """抽取诊断报告：每个文件的适配器/编码/单元数 + 全部跳过原因。
+
+        这是批量稳定性的可见面：几千个文件里偶尔坏一两个是常态，
+        必须让人能一眼定位是哪个文件、什么原因，而不是只在 stdout 闪过。
+        """
+        lines = [
+            "# 抽取诊断报告", "",
+            f"- 文本单元总数：{human(total_units)}",
+            f"- 成功解析文件：{len(file_rows)}",
+            f"- 解析失败文件：{len(skipped)}",
+            f"- 无适配器文件：{len(skipped_no_adapter)}", "",
+            "## 成功解析的文件", "",
+            "| 文件 | 适配器 | 单元数 | 编码 |", "| --- | --- | --- | --- |",
+        ]
+        for rel, adapter, n_units, enc in file_rows:
+            lines.append(f"| `{rel}` | {adapter} | {n_units} | {enc or '—'} |")
+        lines += ["", "## 解析失败（未进入补丁，原文件不动）", ""]
+        if skipped:
+            for s in skipped:
+                lines.append(f"- {s}")
+        else:
+            lines.append("（无）")
+        lines += ["", "## 命中的扩展名但没有适配器（已跳过）", ""]
+        if skipped_no_adapter:
+            for s in skipped_no_adapter[:200]:
+                lines.append(f"- `{s}`")
+            if len(skipped_no_adapter) > 200:
+                lines.append(f"- ……另有 {len(skipped_no_adapter) - 200} 个")
+        else:
+            lines.append("（无）")
+        (self.work / "extract-report.md").write_text(
+            "\n".join(lines) + "\n", encoding="utf-8")
 
     # ----------------------------------------------------------- translate
     def translate(self, translator, target: str = "zh", source: str = "en",

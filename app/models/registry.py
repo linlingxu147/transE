@@ -29,6 +29,24 @@ CATEGORIES: list[tuple[str, str, str, str]] = [
      "CONTEXT LLM"),
 ]
 
+# 大型翻译模型的「最低 / 推荐配置」：像游戏配置表那样挂在模型行下方，
+# 按模型 id 索引，只有这里列出的才展开——OPUS-MT / NLLB 是纯 CPU、不挑显卡，
+# 没有显卡/显存信息可标，就不放表。
+# 每行 = (项目, 最低配置, 推荐配置)；数值取自 README 实测表，改实测数字时
+# 这里要一起改，免得页面和文档对不上。纯展示数据，不参与下载或引擎加载。
+NMT_SPECS: dict[str, list[tuple[str, str, str]]] = {
+    "hymt3-1.8b-q4": [
+        ("显卡", "不需要，纯 CPU", "NVIDIA，4 GB 显存 + CUDA"),
+        ("显存 / 内存", "约 1.5 GB 内存", "约 1.5 GB 显存"),
+        ("磁盘", "1.35 GB", "1.35 GB，建议 SSD"),
+    ],
+    "hymt3-7b-q4": [
+        ("显卡", "不需要，纯 CPU", "NVIDIA，8 GB 显存 + CUDA"),
+        ("显存 / 内存", "约 6 GB 内存", "约 6.1 GB 显存（全层上卡）"),
+        ("磁盘", "5.1 GB", "5.1 GB，建议 SSD"),
+    ],
+}
+
 
 def models_root() -> Path:
     base = os.environ.get("TRANSE_MODELS_DIR")
@@ -87,7 +105,7 @@ class ModelSpec:
     kind: str            # nmt | doc | asr | spk | ocr
     src: str
     tgt: str
-    runtime: str         # marian_onnx | llama_server | doc_layout | faster_whisper | onnx_spk | rapidocr | builtin
+    runtime: str         # marian_onnx | llama_server | doc_layout | faster_whisper | sherpa_stream | sherpa_qwen3 | onnx_spk | rapidocr | builtin
     quant: str
     speed: int           # 1-5，越大越快
     quality: int         # 1-5，越大越准
@@ -263,6 +281,45 @@ CATALOG: list[ModelSpec] = [
         runtime="rapidocr", quant="fp32", speed=4, quality=4, license="Apache-2.0",
         builtin=True,
         note="随 rapidocr-onnxruntime 一起安装，约 13MB，无需单独下载。",
+    ),
+    ModelSpec(
+        id="nemotron-3.5-streaming-0.6b",
+        name="Nemotron 3.5 ASR 0.6B · 流式",
+        kind="asr", src="*", tgt="*", runtime="sherpa_stream", quant="int8",
+        speed=5, quality=4, license="NVIDIA Open Model License",
+        repo="csukuangfj2/sherpa-onnx-nemotron-3.5-asr-streaming-0.6b-560ms-int8-2026-06-11",
+        files=[
+            FileSpec("encoder.int8.onnx", "encoder.int8.onnx", 657_601_403),
+            FileSpec("decoder.int8.onnx", "decoder.int8.onnx", 14_978_075),
+            FileSpec("joiner.int8.onnx", "joiner.int8.onnx", 9_504_438),
+            FileSpec("tokens.txt", "tokens.txt", 131_440, weight=False),
+        ],
+        note="流式字幕主力。600M 的 cache-aware FastConformer-RNNT，560ms 分块，"
+             "int8 约 680MB；CPU 就能实时（把显卡留给 Hy-MT3 翻译）。40 个 locale，"
+             "含英/日/俄与中文（中、日属宽覆盖档）；自带标点、大小写与自动语种，"
+             "边说边出灰字预览，静音收句后出译文。",
+    ),
+    ModelSpec(
+        id="qwen3-asr-0.6b",
+        name="Qwen3-ASR 0.6B · 高精度",
+        kind="asr", src="*", tgt="*", runtime="sherpa_qwen3", quant="int8",
+        speed=3, quality=5, license="Apache-2.0 (Qwen)",
+        repo="csukuangfj2/sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25",
+        files=[
+            FileSpec("conv_frontend.onnx", "conv_frontend.onnx", 44_148_281),
+            FileSpec("encoder.int8.onnx", "encoder.int8.onnx", 182_491_662),
+            FileSpec("decoder.int8.onnx", "decoder.int8.onnx", 755_914_231),
+            FileSpec("tokenizer/vocab.json", "tokenizer/vocab.json", 2_776_833,
+                     weight=False),
+            FileSpec("tokenizer/merges.txt", "tokenizer/merges.txt", 1_671_853,
+                     weight=False),
+            FileSpec("tokenizer/tokenizer_config.json",
+                     "tokenizer/tokenizer_config.json", 12_487, weight=False),
+        ],
+        note="整句高精度备选。0.6B 的 Qwen3-ASR（sherpa-onnx 离线 ONNX，约 0.99GB，"
+             "Apache-2.0）：30 语种 + 22 种中文方言，中/英/日/俄都准。收句后整句识别，"
+             "没有灰字预览；固定 CPU，实测 RTF≈0.15–0.26（5 秒句约 1.2 秒出字）。"
+             "日语、中文准度要求高时在语音页把识别模型换成它。",
     ),
     ModelSpec(
         id="whisper-base",

@@ -39,6 +39,7 @@ class OverlayItem:
     rev: int
     patch: QImage | None = None
     src_px: float = 0.0   # 原文字号；>0 时译文继承它，仅溢出才缩
+    style_rev: int = 0    # 底衬/字色/贴片重采样代数（与 store.Region 对应）
 
 
 def bgra_to_qimage(arr: np.ndarray | None) -> QImage | None:
@@ -281,7 +282,10 @@ class Overlay(QWidget):
 
         for rid, it in new.items():
             o = old.get(rid)
-            if (o is None or o.text != it.text or o.rect != it.rect or o.rev != it.rev):
+            if (o is None or o.text != it.text or o.rect != it.rect
+                    or o.rev != it.rev or o.style_rev != it.style_rev):
+                # style_rev：文字不变但底衬/字色/贴片重采样过（主题切换、
+                # hover 高亮、斑马纹重绘），rev 不变也必须重绘，否则旧贴片残留。
                 changed = True
                 mark(cover_of(it.rect))
                 # 移动/改字的区域：旧位置同样要擦。只标新 rect 会让滚动前的

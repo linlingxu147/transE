@@ -284,10 +284,17 @@ class TestStaleRegions(unittest.TestCase):
         self.assertNotIn("Row B", [r.src for r in st.snapshot()])
 
     def test_stale_region_is_not_drawn(self):
-        """stale = 该位置已有新内容、旧译文不该再显示。"""
+        """stale = 该位置已有新内容、旧译文不该再显示。
+
+        snapshot() 现在是拷贝（不暴露活对象），所以 stale 要经真实局部重读
+        路径产生：只重读 Row B，Row A 未匹配 → 被标 stale。
+        """
         st = self._store_with_two_rows()
-        for r in st.snapshot():
-            r.meta["stale"] = True
+        st.replace_rect((60, 90, 800, 120),
+                        [TextBlock(rect=(80, 140, 250, 28), text="Row B")],
+                        FRAME, full_frame=False)
+        self.assertEqual([r.src for r in st.snapshot() if r.meta.get("stale")],
+                         ["Row A"])
 
         class _Sink:
             items = None
@@ -302,7 +309,8 @@ class TestStaleRegions(unittest.TestCase):
 
         pipe = _FakePipe()
         Pipeline._emit_items(pipe)
-        self.assertEqual(pipe.items_ready.items, [])
+        drawn = [i.text for i in pipe.items_ready.items]
+        self.assertEqual(drawn, ["旧译文"])
 
     def test_changed_text_clears_old_translation(self):
         """内容变了就撤下旧译文：rect 已换成新块的，旧文字不该继续显示。"""

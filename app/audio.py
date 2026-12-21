@@ -496,6 +496,18 @@ class Segmenter:
     def flush(self) -> np.ndarray | None:
         return self._finish() if self._in else None
 
+    def peek(self) -> np.ndarray | None:
+        """当前还没收句的这段语音（含预卷）；空闲时返回 None。
+
+        流式识别起句时要把预卷和已进缓冲的帧一次补喂进去。只在起句时调一次，
+        不要每帧都调——每帧 concat 整段缓冲是 O(n²) 的内存拷贝。
+        """
+        if not self._in or not self._buf:
+            return None
+        if len(self._buf) == 1:
+            return self._buf[0]
+        return np.concatenate(self._buf)
+
     @property
     def speaking(self) -> bool:
         return self._in

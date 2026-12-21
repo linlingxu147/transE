@@ -1,6 +1,6 @@
 from .registry import (
-    CATALOG, CATEGORIES, ModelSpec, asr_specs, by_id, catalog_by_kind, for_pair,
-    installed_asr, installed_nmt, installed_spk, models_root, spk_specs,
+    CATALOG, CATEGORIES, NMT_SPECS, ModelSpec, asr_specs, by_id, catalog_by_kind,
+    for_pair, installed_asr, installed_nmt, installed_spk, models_root, spk_specs,
 )
 from .download import Cancelled, Progress, download_model, remove_model, disk_usage
 from .nmt_onnx import MarianOnnxTranslator
@@ -25,9 +25,9 @@ def load_local(spec: ModelSpec, **kw):
 
 
 __all__ = [
-    "CATALOG", "CATEGORIES", "ModelSpec", "asr_specs", "by_id", "catalog_by_kind",
-    "for_pair", "installed_asr", "installed_nmt", "installed_spk", "models_root",
-    "spk_specs",
+    "CATALOG", "CATEGORIES", "NMT_SPECS", "ModelSpec", "asr_specs", "by_id",
+    "catalog_by_kind", "for_pair", "installed_asr", "installed_nmt",
+    "installed_spk", "models_root", "spk_specs",
     "Cancelled", "Progress", "download_model", "remove_model", "disk_usage",
     "MarianOnnxTranslator", "LlamaServerTranslator", "load_local", "EngineManager",
 ]

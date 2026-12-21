@@ -6,6 +6,8 @@ import io
 from pathlib import Path
 from typing import Any
 
+from ..encoding import read_text as read_text_detected
+from ..encoding import write_text as write_text_detected
 from ..guard import is_translatable
 from ..units import Unit
 from .base import Adapter
@@ -20,7 +22,8 @@ class CsvAdapter(Adapter):
     extensions = (".csv", ".tsv")
 
     def extract(self, path: Path, rel: str) -> tuple[list[Unit], Any]:
-        raw = path.read_text(encoding="utf-8-sig")
+        tf = read_text_detected(path)
+        raw = tf.text
         delim = "\t" if path.suffix.lower() == ".tsv" else _sniff(raw)
         rows = list(csv.reader(io.StringIO(raw), delimiter=delim))
         if not rows:
@@ -45,7 +48,7 @@ class CsvAdapter(Adapter):
             units.append(Unit(file=rel, path=f"r{i + (1 if has_header else 0)}",
                               source=s, context=f"key={key}", max_len=None))
         return units, {"rows": rows, "delim": delim, "col": col,
-                       "has_header": has_header, "key_col": key_col}
+                       "has_header": has_header, "key_col": key_col, "tf": tf}
 
     def repack(self, doc: Any, tr: dict[str, str], out: Path) -> int:
         rows = doc["rows"]
@@ -66,7 +69,11 @@ class CsvAdapter(Adapter):
         buf = io.StringIO()
         csv.writer(buf, delimiter=doc["delim"], lineterminator="\n").writerows(rows)
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(buf.getvalue(), encoding="utf-8")
+        tf = doc.get("tf")
+        if tf is not None:
+            write_text_detected(out, tf, buf.getvalue())
+        else:
+            out.write_text(buf.getvalue(), encoding="utf-8")
         return n
 
 

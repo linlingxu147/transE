@@ -12,7 +12,7 @@
   "bridge_enabled": true,
   "bridge_port": 18765,
   "voice_direction": "zh2en",
-  "voice_asr_model": "whisper-small",
+  "voice_asr_model": "nemotron-3.5-streaming-0.6b",
   "voice_device": "cpu",
   "voice_mic": "",
   "voice_source": "mic",

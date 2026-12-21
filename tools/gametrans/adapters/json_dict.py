@@ -11,8 +11,10 @@ import re
 from pathlib import Path
 from typing import Any
 
+from ..encoding import read_text as read_text_detected
+from ..encoding import write_text as write_text_detected
 from ..guard import is_translatable
-from ..units import Unit, get_by_path, set_by_path
+from ..units import Unit, set_by_path
 from .base import Adapter
 
 # 这些 key 底下全是配置值，进去逐字翻译只会制造 bug
@@ -29,10 +31,12 @@ class JsonAdapter(Adapter):
     extensions = (".json",)
 
     def extract(self, path: Path, rel: str) -> tuple[list[Unit], Any]:
-        doc = json.loads(path.read_text(encoding="utf-8-sig"))
+        tf = read_text_detected(path)
+        doc = json.loads(tf.text)
         units: list[Unit] = []
         self._walk(doc, "", rel, units)
-        return units, doc
+        # 编码信息随句柄带到 repack，回写时原样保留（BOM / 字节序 / 编码）
+        return units, {"doc": doc, "tf": tf}
 
     def _walk(self, node: Any, expr: str, rel: str, out: list[Unit]) -> None:
         if isinstance(node, dict):
@@ -50,15 +54,22 @@ class JsonAdapter(Adapter):
                             context=_context(expr), max_len=None))
 
     def repack(self, doc: Any, tr: dict[str, str], out: Path) -> int:
+        # 兼容旧调用：doc 可能是纯结构（旧格式），也可能是带编码信息的句柄
+        tf = doc.get("tf") if isinstance(doc, dict) and "doc" in doc else None
+        root = doc["doc"] if tf is not None else doc
         n = 0
         for expr, value in tr.items():
             try:
-                set_by_path(doc, expr, value)
+                set_by_path(root, expr, value)
                 n += 1
             except (KeyError, IndexError, TypeError):
                 continue
+        text = json.dumps(root, ensure_ascii=False, indent=2)
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
+        if tf is not None:
+            write_text_detected(out, tf, text)
+        else:
+            out.write_text(text, encoding="utf-8")
         return n
 
 

@@ -35,6 +35,8 @@ WH_MOUSE_LL = 14
 WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP = 0x100, 0x101, 0x104, 0x105
 WM_XBUTTONDOWN, WM_XBUTTONUP = 0x020B, 0x020C
 XBUTTON1, XBUTTON2 = 1, 2
+GW_KEY = 0x8000
+VK_XBUTTON1, VK_XBUTTON2 = 0x05, 0x06
 VK_RCONTROL, VK_F8 = 0xA3, 0x77
 DEFAULT_TRIGGER = {"kind": "key", "vk": VK_RCONTROL}
 GWL_EXSTYLE = -20
@@ -53,6 +55,17 @@ user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int,
 user32.SetWindowPos.restype = wintypes.BOOL
 user32.UnhookWindowsHookEx.argtypes = [wintypes.HHOOK]
 user32.UnhookWindowsHookEx.restype = wintypes.BOOL
+# 轮询按键状态：普通键盘触发键不再装全局键盘钩子（每键都进 Python 回调会拖慢输入）
+user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+user32.GetAsyncKeyState.restype = ctypes.c_short
+
+
+def key_down(vk: int) -> bool:
+    """全局按键是否按下（GetAsyncKeyState 高位置位）。"""
+    try:
+        return bool(user32.GetAsyncKeyState(int(vk)) & GW_KEY)
+    except Exception:
+        return False
 
 
 class KBDLLHOOKSTRUCT(ctypes.Structure):
@@ -293,8 +306,16 @@ class Membrane(QWidget):
         user32.SetWindowPos(wintypes.HWND(self._hwnd), wintypes.HWND(HWND_TOPMOST),
                             0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
         win32.exclude_from_capture(self._hwnd)
+        self._alpha = 0.0
         self.setWindowOpacity(0.0)
         super().showEvent(e)
+
+    def hideEvent(self, e):
+        # 隐藏后不再保留全屏置顶透明窗，定时器也停掉
+        self._timer.stop()
+        self._alpha = 0.0
+        self._target = 0.0
+        super().hideEvent(e)
 
     def set_input_transparent(self, on: bool):
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, on)
@@ -306,6 +327,12 @@ class Membrane(QWidget):
         user32.SetWindowLongW(wintypes.HWND(self._hwnd), GWL_EXSTYLE, ex)
 
     def fade_to(self, t: float):
+        t = max(0.0, float(t))
+        if t > 0 and not self.isVisible():
+            self.show()
+            self.raise_()
+        elif t <= 0 and not self.isVisible():
+            return
         self._target = t
         self._last = time.perf_counter()
         if not self._timer.isActive():
@@ -325,6 +352,8 @@ class Membrane(QWidget):
             self._alpha = self._target
             self.setWindowOpacity(self._alpha)
             self._timer.stop()
+            if self._alpha <= 0.001:
+                self.hide()
 
     def set_regions(self, regions: list[PeekRegion]):
         self.regions = regions
@@ -503,6 +532,8 @@ class PeekController(QObject):
     built = Signal(object)        # (regions, tim)
     partial = Signal(object)      # 流式：已就绪的 PeekRegion 列表（可能不完整）
     captured = Signal(object)     # 改键录制完成：{'kind','vk'|'button'}
+    live_pressed = Signal()       # 按键触发模式：触发键按下
+    live_released = Signal()      # 按键触发模式：触发键松开
 
     def __init__(self, service, target_lang_get):
         super().__init__()
@@ -518,6 +549,14 @@ class PeekController(QObject):
         self._recording = False
         self._enabled = False
         self._holding = False
+        self._live_armed = False
+        self._live_holding = False
+        self._f8_down = False
+        # 普通键盘触发用轮询 GetAsyncKeyState，不再装全局键盘钩子：
+        # 低层键盘钩子会让每一次按键都同步进 Python 回调，游戏/打字时掉帧。
+        self._key_timer = QTimer(self)
+        self._key_timer.setInterval(25)
+        self._key_timer.timeout.connect(self._poll_key)
         self.built.connect(self._on_built)
         self.partial.connect(self._on_partial)
         self.mem.word_clicked.connect(self._on_word)
@@ -526,6 +565,7 @@ class PeekController(QObject):
         self._job: tuple | None = None
         self._job_lock = threading.Lock()
         self._job_event = threading.Event()
+        self._pending_refresh = False
         self._worker: threading.Thread | None = None
         self._stop = threading.Event()
         self._manual = False
@@ -538,14 +578,29 @@ class PeekController(QObject):
         self._enabled = on
         if on:
             win32.set_dpi_awareness()
-            self.mem.show()
+            # 膜改为按需显示：不再一勾选就把全屏置顶透明窗 show 出来，
+            # 只有真正译出内容（或学习模式）才显示，空闲时零窗口、零合成开销。
             self._sync_hooks()
             self.status.emit(f"翻译膜已开启：按住{trigger_label(self._trigger)}译当前屏幕")
         else:
+            self._holding = False
             self._sync_hooks()
-            self.mem.fade_to(0.0)
             self.mem.hide()
             self.status.emit("翻译膜已关闭")
+
+    def set_live_armed(self, on: bool) -> None:
+        """按键触发模式：实时页运行时武装触发键；触发键只发 live 信号，不碰翻译膜。"""
+        on = bool(on)
+        if on == self._live_armed:
+            return
+        self._live_armed = on
+        self._live_holding = False
+        if on:
+            win32.set_dpi_awareness()
+            self._holding = False
+            if not self.mem.learning:
+                self.mem.hide()      # 触发键让位给实时页，膜先收起
+        self._sync_hooks()
 
     # ---- 触发键 ----
     def trigger(self) -> dict:
@@ -607,18 +662,20 @@ class PeekController(QObject):
 
     # ---- 钩子 ----
     def _sync_hooks(self) -> None:
-        """按「是否录制」「是否启用」「触发类型」决定装哪一路钩子。
+        """按「是否录制」「是否启用/武装」「触发类型」决定装哪一路钩子。
 
-        键盘钩子只在需要按键触发（或录制）时装；鼠标钩子只在侧键触发（或录制）时装。
-        少装一个钩子就少一份系统级侵入。
+        普通键盘触发不装全局键盘钩子，改用 25ms 定时轮询 GetAsyncKeyState；
+        低层键盘钩子只在录制改键时临时装（要读到任意键）。鼠标钩子只在鼠标
+        侧键触发（或录制）时装，用来吞掉后退/前进。
         """
-        need_kb = self._recording or (
-            self._enabled and self._trigger["kind"] == "key")
+        active = self._enabled or self._live_armed
+        need_kb_hook = self._recording
         need_ms = self._recording or (
-            self._enabled and self._trigger["kind"] == "mouse")
-        if need_kb and self._hook is None:
+            active and self._trigger["kind"] == "mouse")
+        need_poll = active and not self._recording
+        if need_kb_hook and self._hook is None:
             self._install_keyboard_hook()
-        elif not need_kb and self._hook is not None:
+        elif not need_kb_hook and self._hook is not None:
             user32.UnhookWindowsHookEx(self._hook)
             self._hook = None
             self._proc = None
@@ -628,23 +685,46 @@ class PeekController(QObject):
             user32.UnhookWindowsHookEx(self._mouse_hook)
             self._mouse_hook = None
             self._mouse_proc = None
+        if need_poll and not self._key_timer.isActive():
+            self._key_timer.start()
+        elif not need_poll and self._key_timer.isActive():
+            self._key_timer.stop()
+            self._f8_down = False
+
+    def _poll_key(self) -> None:
+        """轮询触发键边沿（GUI 线程，25ms）。键盘触发键与 F8 切换呈现都在这里。"""
+        if self._recording:
+            return
+        tr = self._trigger
+        if tr["kind"] == "key":
+            down = key_down(int(tr["vk"]))
+            if self._live_armed:
+                if down and not self._live_holding:
+                    self._live_holding = True
+                    self.live_pressed.emit()
+                elif not down and self._live_holding:
+                    self._live_holding = False
+                    self.live_released.emit()
+            elif self.mem.learning:
+                if self._holding:
+                    self._release()
+            elif self._enabled:
+                if down and not self._holding:
+                    self._press()
+                elif not down and self._holding:
+                    self._release()
+        f8 = key_down(VK_F8)
+        if f8 and not self._f8_down:
+            self.toggle_mode()
+        self._f8_down = f8
 
     def _install_keyboard_hook(self):
+        """只用于改键录制：需要读任意一枚键盘按键。"""
         @HOOKPROC
         def hook(nCode, wParam, lParam):
-            if nCode >= 0:
+            if nCode >= 0 and self._recording and wParam in (WM_KEYDOWN, WM_SYSKEYDOWN):
                 kb = ctypes.cast(lParam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
-                vk = int(kb.vkCode)
-                if self._recording and wParam in (WM_KEYDOWN, WM_SYSKEYDOWN):
-                    self._finish_capture({"kind": "key", "vk": vk})
-                elif (not self.mem.learning and self._trigger["kind"] == "key"
-                      and vk == self._trigger["vk"]):
-                    if wParam in (WM_KEYDOWN, WM_SYSKEYDOWN) and not self._holding:
-                        self._press()
-                    elif wParam in (WM_KEYUP, WM_SYSKEYUP):
-                        self._release()
-                elif vk == VK_F8 and wParam == WM_KEYDOWN and not self._recording:
-                    self.toggle_mode()
+                self._finish_capture({"kind": "key", "vk": int(kb.vkCode)})
             return user32.CallNextHookEx(None, nCode, wParam, lParam)
 
         self._proc = hook            # 保存引用：回调不能先被 GC
@@ -660,12 +740,21 @@ class PeekController(QObject):
                     self._finish_capture({"kind": "mouse", "button": btn})
                     return 1                     # 录制时吞掉，别让浏览器乱跳
                 if (self._trigger["kind"] == "mouse" and btn == self._trigger["button"]
-                        and not self.mem.learning):
-                    if wParam == WM_XBUTTONDOWN and not self._holding:
-                        self._press()
-                    elif wParam == WM_XBUTTONUP:
-                        self._release()
-                    return 1                     # 吞掉：侧键用作触发时不再执行后退/前进
+                        and (self._live_armed or not self.mem.learning)):
+                    if self._live_armed:
+                        if wParam == WM_XBUTTONDOWN and not self._live_holding:
+                            self._live_holding = True
+                            self.live_pressed.emit()
+                        elif wParam == WM_XBUTTONUP and self._live_holding:
+                            self._live_holding = False
+                            self.live_released.emit()
+                        return 1                 # 吞掉：侧键不再执行后退/前进
+                    if self._enabled:
+                        if wParam == WM_XBUTTONDOWN and not self._holding:
+                            self._press()
+                        elif wParam == WM_XBUTTONUP:
+                            self._release()
+                        return 1                 # 吞掉：侧键用作触发时不再执行后退/前进
             return user32.CallNextHookEx(None, nCode, wParam, lParam)
 
         self._mouse_proc = hook
@@ -705,19 +794,25 @@ class PeekController(QObject):
         return True
 
     def refresh(self, manual: bool = False):
+        """只登记一次刷新请求；抓屏与 OCR 全在工作线程完成。
+
+        整虚拟桌面抓取 40ms 起步（多屏 4K 上百毫秒），以前在调用线程直接
+        grab_screen()——_press 的 singleShot 回调就在 GUI 线程，等于每按一次
+        触发键界面卡一下。这里只置标志并唤醒 worker。
+        """
         self._manual = manual
-        try:
-            frame, dpr = grab_screen()
-        except Exception as exc:
-            self.status.emit(f"抓屏失败：{exc}")
-            return
-        if frame is None:
-            self.status.emit("抓屏失败：拿不到屏幕画面")
-            return
         with self._job_lock:
-            self._job = (frame, dpr, self._frame_foreground())
+            self._pending_refresh = True
         self._ensure_worker()
         self._job_event.set()
+
+    def _grab_job(self):
+        """抓整虚拟桌面并组装 (frame, dpr, foreground_box)；仅工作线程调用。"""
+        frame, dpr = grab_screen()
+        if frame is None:
+            self.status.emit("抓屏失败：拿不到屏幕画面")
+            return None
+        return (frame, dpr, self._frame_foreground())
 
     @staticmethod
     def _frame_foreground() -> tuple[int, int, int, int] | None:
@@ -742,7 +837,17 @@ class PeekController(QObject):
             with self._job_lock:
                 job = self._job
                 self._job = None
-            if job is None or self._stop.is_set():
+                want = self._pending_refresh
+                self._pending_refresh = False
+            if self._stop.is_set():
+                break
+            if job is None and want:
+                try:
+                    job = self._grab_job()
+                except Exception as exc:
+                    self.status.emit(f"抓屏失败：{exc}")
+                    job = None
+            if job is None:
                 continue
             try:
                 regions, tim = self._build(*job)
@@ -847,7 +952,9 @@ class PeekController(QObject):
         return regions, tim
 
     def _want_show(self) -> bool:
-        """松手后到达的译文不许把膜再弹出来。"""
+        """松手后到达的译文不许把膜再弹出来；按键触发模式下膜完全让位。"""
+        if self._live_armed:
+            return False
         return self._holding or self.mem.learning or getattr(self, "_manual", False)
 
     def _on_partial(self, regions):
@@ -872,6 +979,9 @@ class PeekController(QObject):
     def shutdown(self):
         self._recording = False
         self._enabled = False
+        self._live_armed = False
+        self._live_holding = False
+        self._key_timer.stop()
         self._sync_hooks()
         self._stop.set()
         self._job_event.set()

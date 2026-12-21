@@ -11,7 +11,7 @@ from pathlib import Path
 from PySide6.QtCore import QPoint, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QColor, QGuiApplication, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDialog, QFrame, QHBoxLayout,
+    QApplication, QCheckBox, QDialog, QFrame, QHBoxLayout,
     QLineEdit, QMainWindow, QMenu, QPushButton, QScrollArea,
     QSystemTrayIcon, QVBoxLayout, QWidget,
 )
@@ -21,7 +21,7 @@ from .dock import EdgeDock
 from .hotkey import MOD_ALT, MOD_CONTROL, VK_Q, VK_S, VK_SPACE, GlobalHotkey
 from .hover import Hover
 from .instance import SingleInstance
-from .lens import LensPanel
+from .lens import LensOverlay, LensPanel
 from .log import get_logger, setup_logging
 from .mini_state import DOCKED, clamp_xy, resolve_state
 from .models import EngineManager, by_id, for_pair
@@ -33,7 +33,7 @@ from .typer import focus as focus_window
 from .uia_text import screen_at_physical
 from .ui_kit import (
     ACCENT, COL_CONSOLE, COL_WORKBENCH, INK_DIM, INK_FAINT, SLIP_LINE,
-    StatGrid, StatusPill, TabPane, Section, eyebrow, hairline, label, vspace,
+    ComboBox, StatGrid, StatusPill, TabPane, Section, eyebrow, hairline, label, vspace,
 )
 from .ui_kit import apply as apply_theme
 from .ui_files import FilesPage
@@ -55,19 +55,65 @@ from .vl_ocr import VlOcrEngine
 
 # 可用提交内存（MB）的两道门槛：抢不到内存时本地模型加载失败是原生 abort，
 # 用户只看到窗口一闪，所以宁可主动不加载，也别硬上。
-WARM_MIN_MB = 1000     # 声纹预热
 MODEL_MIN_MB = 1800    # 本地模型自动加载
+
+# 实时页框选区域的最小边长：再小就只剩一两条笔画，OCR 无从下手
+MIN_LIVE_REGION = 24
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
 CONFIG_PATH = ROOT / "settings.json"
 
 
+def _sanitize_config(loaded: dict, defaults: dict) -> dict:
+    """按默认值的类型逐项校验 settings.json。
+
+    以前直接 defaults.update(loaded)：手改/旧版写进去的 `"llm_enabled": "false"`
+    是 truthy，会把云端兜底打开；数字/字符串错型也会在运行时炸在无关的地方。
+    错型项回落到默认值，未知键原样保留（向前兼容）。None 默认表示可选值。
+    """
+    out = dict(defaults)
+    for k, default in defaults.items():
+        if k not in loaded:
+            continue
+        v = loaded[k]
+        if default is None:
+            out[k] = v
+        elif isinstance(default, bool):
+            out[k] = v if isinstance(v, bool) else default
+        elif isinstance(default, int):
+            out[k] = v if isinstance(v, int) and not isinstance(v, bool) else default
+        elif isinstance(default, float):
+            out[k] = (v if isinstance(v, (int, float))
+                      and not isinstance(v, bool) else default)
+        elif isinstance(default, str):
+            out[k] = v if isinstance(v, str) else default
+        elif isinstance(default, dict):
+            out[k] = v if isinstance(v, dict) else default
+        elif isinstance(default, list):
+            out[k] = v if isinstance(v, list) else default
+        else:
+            out[k] = v
+    for k, v in loaded.items():
+        if k not in defaults:
+            out[k] = v
+    return out
+
+
 def load_config() -> dict:
     defaults = {
+        "config_version": 2,
         "target_lang": "zh",
         "source_lang": "en",
         "scene": "game",
+        # 实时工作模式：continuous 连续实时（默认）/ trigger 按住触发键才读取翻译
+        "live_mode": "continuous",
+        # 点「停止」后是否保留已加载的本地模型：默认卸载，释放显存/内存
+        "keep_model_on_stop": False,
+        # 实时页框选的翻译区域：屏幕物理像素 [x, y, w, h]；null = 整个目标窗口。
+        # 显示器布局变了就失效，启动/开始时会自动校验并退回窗口模式。
+        "live_region": None,
+        "live_region_on": False,
         "local_model": "",
         "glossary_first": True,
         "auto_lang": True,
@@ -80,7 +126,7 @@ def load_config() -> dict:
         # 语音链路。默认不自动开麦：录音在系统层面是敏感权限，
         # 由用户在「声音翻译」页点开始才启动。
         "voice_direction": "zh2en",
-        "voice_asr_model": "whisper-small",
+        "voice_asr_model": "nemotron-3.5-streaming-0.6b",
         "voice_device": "cpu",
         "voice_mic": "",
         # 音源：mic = 我说的，loop = 电脑放的（队友），both = 两个都听
@@ -112,8 +158,8 @@ def load_config() -> dict:
         # 纯像素画面交给 Ctrl+Alt+Q 的 Lens，不做隐式 OCR 兜底。
         "hover_enabled": False,
         # 屏幕阅读（原第二轮重设计，①②④ 已转正）。
-        # 膜默认开：只有按住右 Ctrl 才动作，空闲不抓屏；事件通道随它自动拉起。
-        "peek_enabled": True,         # ① 翻译膜：按住右Ctrl译整屏
+        # 膜默认关：膜改为按需显示后空闲几乎无开销，但默认不该替用户开全局触发键。
+        "peek_enabled": False,        # ① 翻译膜：按住右Ctrl译整屏
         "peek_mode": "native",        # native 原生覆盖 / ruby 行间注
         # 覆盖贴条皮肤：slip 暖炭贴条（默认）/ glass 薄一层 / minimal 只换字
         "overlay_skin": "slip",
@@ -126,7 +172,17 @@ def load_config() -> dict:
     }
     if CONFIG_PATH.exists():
         try:
-            defaults.update(json.loads(CONFIG_PATH.read_text("utf-8")))
+            loaded = json.loads(CONFIG_PATH.read_text("utf-8"))
+            if not isinstance(loaded, dict):
+                raise ValueError("settings.json 顶层必须是 JSON 对象")
+            defaults = _sanitize_config(loaded, defaults)
+            if "config_version" not in loaded:
+                # v1 → v2：旧版本默认把翻译膜设为常驻开启（全屏膜+全局按键监听），
+                # 升级后一次性关掉，避免旧 settings.json 里残留的旧默认继续生效；
+                # 依赖膜的学习模式保持开启。
+                if not defaults.get("learning_enabled"):
+                    defaults["peek_enabled"] = False
+                defaults["config_version"] = 2
         except Exception:
             # 解析不了就别让它留着被下一次 save_config 覆盖掉：先改名留档，
             # 否则 api_key / 模型选择会在用户毫无察觉的情况下永久丢失
@@ -298,6 +354,9 @@ class MiniLed(QWidget):
         self.setToolTip("待机")
 
     def set_state(self, state: str) -> None:
+        if getattr(self, "_state", None) == state:
+            return
+        self._state = state
         self._c = QColor({"run": ACCENT, "pause": INK_DIM,
                           "error": "#E2836A"}.get(state, INK_FAINT))
         self.setToolTip({"run": "运行中", "pause": "已暂停",
@@ -364,6 +423,10 @@ class MiniReadout(QWidget):
 
     def set_state(self, state: str, status: str, target: str = "",
                   detail: str = "") -> None:
+        key = (state, status, target, detail)
+        if getattr(self, "_state_key", None) == key:
+            return              # 每 0.5s 的统计刷新大多没有变化，不做无效重绘
+        self._state_key = key
         self._state = state
         self._status = status
         self._target = target
@@ -376,7 +439,7 @@ class MiniReadout(QWidget):
         self._render()
 
     def set(self, key: str, value: str) -> None:
-        if key in self._metrics:
+        if key in self._metrics and self._metrics[key] != value:
             self._metrics[key] = value
             self._render_tooltip()
 
@@ -436,6 +499,7 @@ class ControlPanel(QMainWindow):
         DATA.mkdir(exist_ok=True)
         self.cache = TranslationCache(DATA / "cache.db")
         self.mgr = EngineManager()
+        self.mgr.set_load_provider(self._selected_model_id)
         self.service = TranslateService(
             self.cache, use_glossary=bool(self.cfg["glossary_first"]),
             auto_lang=bool(self.cfg.get("auto_lang", True)))
@@ -445,7 +509,20 @@ class ControlPanel(QMainWindow):
         self.overlay = Overlay()
         self.overlay.skin = self.cfg.get("overlay_skin", "slip")
         self._windows: list[win32.WindowInfo] = []
+        self._live_region = self._load_live_region()
+        self._region_pick: LensOverlay | None = None
+        self._region_resume = False
+        self._run_region: tuple[int, int, int, int] | None = None
+        # 区域框是不是开着。开了才有"只翻框内"，关掉就是整窗模式。
+        self._region_on = bool(self.cfg.get("live_region_on", False)) \
+            and self._live_region is not None
+        if not self._region_on and self.cfg.get("live_region_on"):
+            self.cfg["live_region_on"] = False
+        self._region_frame = None      # RegionFrame，第一次要显示时才创建
         self._started = False
+        self._starting = False         # 正在按需加载引擎，加载完成后自动开始
+        self._pending_start: dict | None = None
+        self._starting_model: str | None = None
         self._regions = 0
         # 提交余量：原生侧（onnxruntime / OpenBLAS）分配失败不会抛异常，
         # 而是 abort 整个进程。启动前先量一次，不够就别去碰模型。
@@ -483,10 +560,6 @@ class ControlPanel(QMainWindow):
         self.word_popup.remove_requested.connect(self._on_entry_remove)
         self.popup_text.connect(self._on_popup_text)
         self._popup_token = 0
-        # 声纹预热要占几百 MB；提交不够时这一句就是整个进程的墓碑，
-        # 宁可这次不预热（第一次说话时再懒加载），也别让程序起不来。
-        if self._commit_mb >= WARM_MIN_MB:
-            threading.Thread(target=speaker().warm, daemon=True).start()
         self.peek = PeekController(self.service, lambda: self.cfg["target_lang"])
         self.peek.set_word_handler(self._on_word_clicked)
         self.peek.set_trigger(self.cfg.get("peek_trigger"))
@@ -502,6 +575,7 @@ class ControlPanel(QMainWindow):
         self._vlm: VlOcrEngine | None = None
         self.watcher.window_opened.connect(self.supervisor.trigger)
         self.watcher.text_changed.connect(self._on_text_event)
+        self.watcher.failed.connect(self._on_watcher_failed)
 
         self._build_ui()
         # 悬停取词与 Lens 都挂在主应用同一个 TranslateService 上：缓存、词表、
@@ -509,7 +583,7 @@ class ControlPanel(QMainWindow):
         self.hover = Hover(self.service, self.mgr,
                            lambda: self.cfg["target_lang"])
         self.lens = LensPanel(self.service, self.mgr,
-                              lambda: self.cfg["target_lang"], self.cfg)
+                              lambda: self.cfg["target_lang"])
         self._connect()
         self._setup_hotkeys()
         self.refresh_windows()
@@ -522,8 +596,10 @@ class ControlPanel(QMainWindow):
         # 上次显式开启过悬停才恢复；首次运行保持关闭
         if self.cfg.get("hover_enabled", False):
             self.hover.set_enabled(True)
-        # 全局热键可能在用户还没进过文本页时就触发；OCR 会话先建好，别让第一次框选干等。
+        # 只恢复勾选与偏好；OCR/模型/翻译膜/事件通道都等第一次真正使用或点开始翻译。
         self._restore_lab_features()
+        if self._region_on:
+            self._show_region_frame()
 
     # ---------------- 浏览器桥接 ----------------
     def _start_bridge(self):
@@ -548,11 +624,37 @@ class ControlPanel(QMainWindow):
         try:
             srv = BridgeServer(self.service, engine_info,
                                port=bridge_port(self.cfg), mode="embedded",
-                               target_lang=self.cfg["target_lang"], cfg=self.cfg)
+                               target_lang=self.cfg["target_lang"], cfg=self.cfg,
+                               ensure_engine=self._ensure_engine_for_request)
             srv.start()
             return srv
         except OSError:
             return None
+
+    def _ensure_engine_for_request(self) -> None:
+        """桥接首次收到翻译请求时按需加载当前选中的本地模型（最多等 20s）。"""
+        mid = self._selected_model_id()
+        if not mid:
+            return
+        spec = by_id(mid)
+        if (spec is None or spec.builtin or spec.kind != "nmt"
+                or not spec.installed):
+            return
+        if (self.mgr.engine is not None and self.mgr.spec is not None
+                and self.mgr.spec.id == spec.id):
+            self.service.primary = self.mgr.engine
+            return
+        if not (self.mgr.busy and self.mgr.loading_id == spec.id):
+            self.mgr.load_async(spec.id)
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline:
+            if (self.mgr.engine is not None and self.mgr.spec is not None
+                    and self.mgr.spec.id == spec.id):
+                self.service.primary = self.mgr.engine
+                return
+            if not self.mgr.busy:
+                return
+            time.sleep(0.1)
 
     # ---------------- UI ----------------
     def _build_ui(self) -> None:
@@ -588,7 +690,7 @@ class ControlPanel(QMainWindow):
             lambda: self.cfg["target_lang"], self._get_vlm,
             self._hide_for_snip, self._restore_after_snip)
         self.tabs.addTab(self.lab_page, "实验", COL_CONSOLE)
-        self.models_page = ModelsPage(self.mgr)
+        self.models_page = ModelsPage(self.mgr, selected_id=self._selected_model_id)
         self.tabs.addTab(self.models_page, "模型", COL_WORKBENCH)
         self.setCentralWidget(self.tabs)
         self.setMinimumSize(560, 560)
@@ -627,7 +729,7 @@ class ControlPanel(QMainWindow):
         self.mini_snip.setObjectName("miniicon")
         self.mini_snip.setIcon(glyphs.icon("crop", INK_DIM))
         self.mini_snip.setIconSize(glyphs.icon_size(15))
-        self.mini_snip.setToolTip("框选翻译（Ctrl+Alt+Q）：翻译 / 提取表格")
+        self.mini_snip.setToolTip("框选翻译（Ctrl+Alt+Q）：翻译 / 原位翻译 / 提取表格")
         self.mini_dock = QPushButton()
         self.mini_dock.setObjectName("miniicon")
         self.mini_dock.setIcon(glyphs.icon("dock", INK_DIM))
@@ -667,6 +769,8 @@ class ControlPanel(QMainWindow):
 
     def _snip_hotkey(self) -> None:
         """功能条/全局热键/文本页共用入口。真正藏窗由 Lens 发 capture_begin 驱动。"""
+        if self._region_pick is not None:
+            return                      # 正在选实时区域，别叠第二层遮罩
         self.lens.start_capture()
 
     def _toggle_hover(self, checked: bool) -> None:
@@ -689,17 +793,32 @@ class ControlPanel(QMainWindow):
 
     # ---- 屏幕阅读：① 膜 / ② 事件通道 / ④ 监督环 ----
     def _sync_events_channel(self) -> None:
-        """② 不做独立开关：它是膜的自动跟随依赖，谁需要谁拉起。"""
-        want = (bool(self.cfg.get("peek_enabled"))
-                or bool(self.cfg.get("supervisor_enabled")))
+        """② 不做独立开关：事件通道只在实时翻译会话运行期间才拉起。"""
+        want = bool(self._started) and (
+            bool(self.cfg.get("peek_enabled"))
+            or bool(self.cfg.get("learning_enabled"))
+            or bool(self.cfg.get("supervisor_enabled")))
         if want:
             self.watcher.start()
-            self.events_state.setText("事件通道：运行中（UIA 订阅，空闲 CPU 0%）")
+            err = self.watcher.error
+            if err and not self.watcher.running():
+                self._on_watcher_failed(err)      # 上次的失败还没清掉，别报「运行中」
+            else:
+                self.events_state.setText("事件通道：运行中（UIA 订阅，空闲 CPU 0%）")
+                self.events_state.setToolTip("")
         else:
             self.watcher.stop()
             self.events_state.setText("事件通道：待机（空闲 CPU 0%）")
+            self.events_state.setToolTip("")
+
+    def _on_watcher_failed(self, message: str) -> None:
+        """UIA 加载失败时如实显示，不能静默显示成「运行中」。"""
+        self.events_state.setText("事件通道：不可用（UIA 加载失败）")
+        self.events_state.setToolTip(message)
 
     def _on_focus_event(self, hwnd: int) -> None:
+        if not self._started:
+            return
         if self.cfg.get("peek_enabled") or self.cfg.get("supervisor_enabled"):
             self.events_state.setText(f"事件通道：运行中 · 当前窗口 #{hwnd}")
         if self.cfg.get("supervisor_enabled"):
@@ -716,10 +835,14 @@ class ControlPanel(QMainWindow):
         on = bool(checked)
         self.cfg["peek_enabled"] = on
         save_config(self.cfg)
-        self.peek.set_enabled(on)
-        if not on and self.study_page.click_check.isChecked():
-            self.study_page.click_check.setChecked(False)
-        self._sync_events_channel()
+        if self._started:
+            self.peek.set_enabled(on)
+            if not on and self.study_page.click_check.isChecked():
+                self.study_page.click_check.setChecked(False)
+            self._sync_events_channel()
+        else:
+            self._show_hint(
+                "已勾选翻译膜：点「开始翻译」后启用。" if on else "已取消翻译膜。", "ok")
         self._sync_tray_menu()
 
     def _toggle_peek_mode(self, idx: int) -> None:
@@ -745,8 +868,11 @@ class ControlPanel(QMainWindow):
         on = bool(checked)
         self.cfg["supervisor_enabled"] = on
         save_config(self.cfg)
-        self.supervisor.set_enabled(on)
-        self._sync_events_channel()
+        if self._started:
+            self.supervisor.set_enabled(on)
+            self._sync_events_channel()
+        else:
+            self.sup_state.setText("已启用（开始翻译后生效）" if on else "未启用")
         if not on:
             self.sup_state.setText("未启用")
 
@@ -783,6 +909,7 @@ class ControlPanel(QMainWindow):
         self.cfg["peek_trigger"] = tr
         save_config(self.cfg)
         self._sync_trigger_btn()
+        self._sync_live_mode_ui()
         name = trigger_label(tr)
         if tr["kind"] == "key" and (0x30 <= tr["vk"] <= 0x39 or 0x41 <= tr["vk"] <= 0x5A):
             self._show_hint(f"已设为 {name}：这个键打字时会频繁误触，"
@@ -812,21 +939,11 @@ class ControlPanel(QMainWindow):
         self._sync_tray_menu()
 
     def start(self) -> None:
+        # 启动只做界面：OCR、模型、翻译膜、触发键都不预热，等用户点「开始翻译」
         if self.cfg.get("start_in_mini", False):
             self.enter_mini()
         else:
             self.show()
-        # 预热放到第一帧之后。这三件事（OCR 会话、本地 NMT、多语引擎）在
-        # __init__ 里跑时窗口还没 paint，一开就吃掉 3.5 GB 内存与几秒 GIL，
-        # 用户看到的就是「双击没反应 / 打开就卡死」。拖 0.6s 不耽误任何功能：
-        # 引擎状态行本来就是异步刷的。
-        QTimer.singleShot(600, self._warm_up)
-
-    def _warm_up(self) -> None:
-        threading.Thread(target=warm_ocr, daemon=True).start()
-        self._autoload_model()
-        # 主场景 en+ja：后台预热多语引擎，第一条日语不卡在加载上
-        threading.Thread(target=self.service.warm_multi, daemon=True).start()
 
     def _mini_screen(self) -> QRect:
         scr = QGuiApplication.screenAt(self.mini.geometry().center())
@@ -878,6 +995,11 @@ class ControlPanel(QMainWindow):
         was = self.mini_pin.isVisible()
         show = bool(self.mini.isVisible() and self.dock.edge
                     and self.dock.expanded)
+        pinned = bool(self.dock.pinned)
+        key = (show, pinned)
+        if getattr(self, "_pin_key", None) == key and was == show:
+            return              # 2Hz 统计刷新里绝大多数时候没变化：不重渲染 SVG 图标
+        self._pin_key = key
         self.mini_pin.setVisible(show)
         if show != was:
             self.mini.sync_width()
@@ -885,9 +1007,9 @@ class ControlPanel(QMainWindow):
             if not (self.dock.edge and self.dock.expanded):
                 self._fit_mini_to_screen()
         self.mini_pin.setIcon(glyphs.icon(
-            "pin", ACCENT if self.dock.pinned else INK_DIM, 15))
-        self.mini_pin.setToolTip("取消固定" if self.dock.pinned else "固定展开（不自动收缩）")
-        self.mini_pin.setProperty("active", "true" if self.dock.pinned else "false")
+            "pin", ACCENT if pinned else INK_DIM, 15))
+        self.mini_pin.setToolTip("取消固定" if pinned else "固定展开（不自动收缩）")
+        self.mini_pin.setProperty("active", "true" if pinned else "false")
         self._repolish(self.mini_pin)
 
     def _toggle_pin(self) -> None:
@@ -931,6 +1053,8 @@ class ControlPanel(QMainWindow):
                 status = "已暂停" if paused else "运行中"
                 if self._regions:
                     status += f" · {self._regions} 处"
+            elif getattr(self, "_starting", False):
+                kind, status = "run", "准备中"
         self.mini.apply_status(kind, status, target, detail)
         self._sync_pin_button()
 
@@ -947,14 +1071,290 @@ class ControlPanel(QMainWindow):
         self.raise_()
         self.activateWindow()
 
-    # ---------------- 目标窗口 ----------------
-    def _sync_target(self) -> None:
-        idx = self.window_combo.currentIndex()
-        if 0 <= idx < len(self._windows):
-            title = self._windows[idx].title.strip()
-            self._target_title = title or self._windows[idx].label
+    # ---------------- 目标窗口与翻译区域 ----------------
+    @staticmethod
+    def _clean_region(raw) -> tuple[int, int, int, int] | None:
+        if not isinstance(raw, (list, tuple)) or len(raw) != 4:
+            return None
+        try:
+            return tuple(int(v) for v in raw)  # type: ignore[return-value]
+        except (TypeError, ValueError):
+            return None
+
+    def _live_region_ok(self, region) -> bool:
+        """区域必须完整落在一块显示器内。
+
+        跨屏时两块屏的缩放可能不同，覆盖层只能按一个 dpr 摆，跨出去就错位；
+        Qt 的逻辑坐标在多屏下是拼接出来的，判断边界只能问 Win32 的物理矩形。
+        """
+        if not region:
+            return False
+        x, y, w, h = region
+        if w < MIN_LIVE_REGION or h < MIN_LIVE_REGION:
+            return False
+        m = win32.monitor_rect_at(x + w // 2, y + h // 2)
+        if m is None:
+            return False
+        mx, my, mw, mh = m
+        return (x >= mx and y >= my and x + w <= mx + mw and y + h <= my + mh)
+
+    def _load_live_region(self) -> tuple[int, int, int, int] | None:
+        r = self._clean_region(self.cfg.get("live_region"))
+        if r is None:
+            return None
+        if not self._live_region_ok(r):
+            # 显示器拔了/分辨率变了：上次的区域已经没有意义。留着只会让覆盖层
+            # 落在屏幕外，静默清掉并写回，让下次启动干净。
+            self.cfg["live_region"] = None
+            save_config(self.cfg)
+            return None
+        return r
+
+    def _region_active(self) -> bool:
+        """区域模式生效中：开关开着且手上有一个合法区域。"""
+        return bool(self._region_on) and self._live_region is not None
+
+    def _sync_region_ui(self) -> None:
+        r = self._live_region
+        on = self._region_active()
+        self.region_check.blockSignals(True)
+        self.region_check.setChecked(on)
+        self.region_check.blockSignals(False)
+        if r is None:
+            self.region_label.setText("整个窗口")
+            self.region_label.setToolTip("开始翻译时处理所选窗口的全部内容")
+            self.region_btn.setText("框选区域…")
+            self.window_combo.setEnabled(True)
+            self.refresh_btn.setEnabled(True)
+            return
+        x, y, w, h = r
+        self.region_label.setText(f"{w}×{h}" + ("" if on else "（已关闭）"))
+        self.region_label.setToolTip(f"屏幕物理坐标 ({x}, {y})，{w}×{h}")
+        self.region_btn.setText("重新框选…")
+        # 区域模式下不看窗口列表：留着能点只会让人以为选窗口还有用
+        self.window_combo.setEnabled(not on)
+        self.refresh_btn.setEnabled(not on)
+
+    # ---------------- 区域框（可见的虚线框） ----------------
+    def _ensure_region_frame(self):
+        if self._region_frame is None:
+            from .frame import RegionFrame
+
+            f = RegionFrame()
+            f.committed.connect(self._on_frame_committed)
+            f.close_requested.connect(self._on_frame_close)
+            self._region_frame = f
+        return self._region_frame
+
+    @staticmethod
+    def _physical_from_logical(rect: QRect) -> tuple[int, int, int, int]:
+        """逻辑矩形 → 物理像素。dpr 取矩形中心所在屏，与覆盖层同一套换算。"""
+        scr = QGuiApplication.screenAt(rect.center())
+        dpr = float(scr.devicePixelRatio()) if scr is not None else 1.0
+        return (round(rect.x() * dpr), round(rect.y() * dpr),
+                round(rect.width() * dpr), round(rect.height() * dpr))
+
+    def _region_logical(self, region) -> QRect:
+        """物理矩形 → 逻辑矩形，和 on_start 里摆覆盖层用的是同一个除法。"""
+        x, y, w, h = region
+        scr = screen_at_physical(int(x + w / 2), int(y + h / 2))
+        dpr = float(scr.devicePixelRatio()) if scr is not None else 1.0
+        if dpr <= 0:
+            dpr = 1.0
+        return QRect(round(x / dpr), round(y / dpr),
+                     max(1, round(w / dpr)), max(1, round(h / dpr)))
+
+    def _show_region_frame(self) -> None:
+        r = self._live_region
+        if r is None:
+            return
+        f = self._ensure_region_frame()
+        f.set_box_rect(self._region_logical(r))
+        f.show()
+        f.raise_()
+
+    def _hide_region_frame(self) -> None:
+        if self._region_frame is not None:
+            self._region_frame.hide()
+
+    def _toggle_region(self, on: bool) -> None:
+        """勾选框：开 = 显出虚线框并且只翻框内；关 = 框消失、停止区域翻译。"""
+        on = bool(on)
+        if on and self._live_region is None:
+            # 还没框过：先走一次框选，框完自动打开（_on_region_picked 会置位）
+            self._sync_region_ui()
+            self._pick_live_region()
+            return
+        self._region_on = on
+        self.cfg["live_region_on"] = on
+        save_config(self.cfg)
+        if on:
+            self._show_region_frame()
+            self._sync_region_ui()
+            self._sync_target()
+            self._sync_tray_menu()
+            if self._started and self._run_region is None:
+                # 本来按整窗跑：换成区域模式得重开一轮，抓帧来源不一样
+                self.on_stop()
+                self.on_start()
+            elif self._started:
+                self._show_hint("已切到框内翻译：拖边改大小，拖左上角标签移动。", "ok")
+            else:
+                self._show_hint("区域框已显示：拖四条边改大小，拖左上角标签整块移动；"
+                                "点「开始翻译」后只翻框内。", "ok")
+            return
+        self._hide_region_frame()
+        stopped = False
+        if self._started and self._run_region is not None:
+            self.on_stop()
+            stopped = True
+        self._sync_region_ui()
+        self._sync_target()
+        self._sync_tray_menu()
+        self._show_hint("区域框已关闭，翻译已停止；要从整个窗口继续就再点开始。"
+                        if stopped else "区域框已关闭。", "ok")
+
+    def _on_frame_committed(self, logical: QRect) -> None:
+        """框被拖动/缩放后：换算成物理像素，校验落屏，写回配置并热更新流水线。"""
+        f = self._region_frame
+        if f is None:
+            return
+        prev = self._live_region
+        region = self._physical_from_logical(logical)
+        if not self._live_region_ok(region):
+            if prev is not None:
+                f.set_box_rect(self._region_logical(prev))
+            self._show_hint("框得完整落在一块显示器内：跨屏时两块屏缩放可能不同，"
+                            "覆盖层会对不齐。", "warn", source="target")
+            return
+        x, y, w, h = region
+        if region == prev:
+            return
+        self._live_region = region
+        self.cfg["live_region"] = [x, y, w, h]
+        save_config(self.cfg)
+        self._sync_region_ui()
+        self._sync_target()
+        if self._started and self._run_region is not None:
+            self._run_region = region
+            # 覆盖层立刻跟手：等捕获线程下一帧的几何信号会有 ~80ms 的错位
+            self.overlay.setGeometry(logical)
+            self.pipeline.set_region(region)
+            self.overlay.raise_()
+            f.raise_()
+
+    def _on_frame_close(self) -> None:
+        self._clear_live_region()
+
+    def _pick_live_region(self) -> None:
+        """框选一块屏幕区域，实时翻译只处理它。"""
+        if self._region_pick is not None:
+            return
+        if getattr(self.lens, "overlay", None) is not None:
+            self._show_hint("正在框选翻译，先完成或取消那一次框选。", "warn")
+            return
+        # 运行中框选先停下来：覆盖层会挡在选区上，冻结出来的底图还会带着旧译文
+        self._region_resume = self._started
+        if self._started:
+            self.on_stop()
+        self._clear_mini_error()
+        self._hide_for_snip()
+        # 主窗隐藏到合成器落地有一帧延迟，冻结底图前先等它
+        QTimer.singleShot(90, self._show_region_picker)
+
+    def _show_region_picker(self) -> None:
+        if self._region_pick is not None:
+            return
+        try:
+            picker = LensOverlay(
+                hint="拖拽框选要实时翻译的区域 · Esc 取消",
+                min_side=MIN_LIVE_REGION)
+        except Exception as exc:
+            get_logger("live").warning("区域框选层创建失败", exc_info=True)
+            self._restore_after_snip(True)
+            self._resume_after_region_pick()
+            self._show_hint(f"框选失败：{type(exc).__name__}: {exc}", "warn")
+            return
+        picker.accepted.connect(self._on_region_picked)
+        picker.cancelled.connect(self._on_region_cancelled)
+        self._region_pick = picker
+        picker.show()
+        picker.raise_()
+        picker.activateWindow()
+        picker.setFocus()
+
+    def _resume_after_region_pick(self) -> None:
+        """框选前在运行的话，结束后自动接着跑。"""
+        resume = self._region_resume
+        self._region_resume = False
+        if resume:
+            self.on_start()
+
+    def _on_region_picked(self, physical: QRect, _logical: QRect) -> None:
+        self._region_pick = None
+        x, y, w, h = (int(physical.x()), int(physical.y()),
+                      int(physical.width()), int(physical.height()))
+        ok = self._live_region_ok((x, y, w, h))
+        if ok:
+            self._live_region = (x, y, w, h)
+            self._region_on = True      # 框完直接进区域模式，不用再勾一次
+            self.cfg["live_region"] = [x, y, w, h]
+            self.cfg["live_region_on"] = True
+            save_config(self.cfg)
+            self._sync_region_ui()
+            self._sync_target()
+            self._sync_tray_menu()
+        self._restore_after_snip(True)
+        self._resume_after_region_pick()
+        if ok:
+            self._show_region_frame()
+            self._show_hint(f"已框选 {w}×{h}：拖四条边改大小，"
+                            "拖左上角标签整块移动。", "ok")
         else:
-            self._target_title = ""
+            self._show_hint("这块区域跨了两块显示器（缩放可能不同），"
+                            "请选一块屏内的区域。", "warn", source="target")
+
+    def _on_region_cancelled(self) -> None:
+        self._region_pick = None
+        self._restore_after_snip(True)
+        resumed = self._region_resume
+        self._resume_after_region_pick()
+        self._sync_region_ui()      # 取消框选要把勾选框退回去
+        if not resumed:
+            self._show_hint("已取消框选。", "ok")
+
+    def _clear_live_region(self) -> None:
+        """框上的 × / 关掉区域模式：清区域、关框、停翻译。"""
+        self._hide_region_frame()
+        was_on = self._region_on
+        self._region_on = False
+        self._live_region = None
+        self.cfg["live_region"] = None
+        self.cfg["live_region_on"] = False
+        save_config(self.cfg)
+        stopped = False
+        if self._started and self._run_region is not None:
+            self.on_stop()
+            stopped = True
+        self._sync_region_ui()
+        self._sync_target()
+        self._sync_tray_menu()
+        if stopped:
+            self._show_hint("区域框已关闭，翻译已停止；改回整窗模式点开始即可。", "ok")
+        elif was_on:
+            self._show_hint("区域框已关闭。", "ok")
+
+    def _sync_target(self) -> None:
+        if self._region_active():
+            w, h = self._live_region[2], self._live_region[3]
+            self._target_title = f"区域 {w}×{h}"
+        else:
+            idx = self.window_combo.currentIndex()
+            if 0 <= idx < len(self._windows):
+                title = self._windows[idx].title.strip()
+                self._target_title = title or self._windows[idx].label
+            else:
+                self._target_title = ""
         self._sync_mini_state()
 
     # ---------------- 托盘 / 启动形态 ----------------
@@ -991,6 +1391,11 @@ class ControlPanel(QMainWindow):
         self.tray_full.triggered.connect(self.enter_full)
         self.tray_snip = QAction("框选翻译 (Ctrl+Alt+Q)", menu)
         self.tray_snip.triggered.connect(self._snip_hotkey)
+        self.tray_region = QAction("翻译区域框", menu)
+        self.tray_region.setCheckable(True)
+        self.tray_region.setChecked(self._region_active())
+        self.tray_region.setToolTip("屏幕上的虚线框：只翻译框内，拖边改大小")
+        self.tray_region.toggled.connect(self._toggle_region)
         self.tray_hover = QAction("悬停取词翻译", menu)
         self.tray_hover.setCheckable(True)
         self.tray_hover.setChecked(bool(self.cfg.get("hover_enabled", False)))
@@ -1012,6 +1417,7 @@ class ControlPanel(QMainWindow):
         menu.addAction(self.tray_toggle)
         menu.addAction(self.tray_full)
         menu.addAction(self.tray_snip)
+        menu.addAction(self.tray_region)
         menu.addAction(self.tray_hover)
         menu.addAction(self.tray_peek)
         menu.addAction(self.tray_learn)
@@ -1051,6 +1457,10 @@ class ControlPanel(QMainWindow):
         self.tray_learn.blockSignals(True)
         self.tray_learn.setChecked(bool(self.cfg.get("learning_enabled", False)))
         self.tray_learn.blockSignals(False)
+        if getattr(self, "tray_region", None) is not None:
+            self.tray_region.blockSignals(True)
+            self.tray_region.setChecked(self._region_active())
+            self.tray_region.blockSignals(False)
 
     def on_start_mini_changed(self, checked: bool) -> None:
         self.cfg["start_in_mini"] = bool(checked)
@@ -1102,22 +1512,41 @@ class ControlPanel(QMainWindow):
 
     def _sync_buttons(self) -> None:
         paused = self.pause_btn.text() == "恢复"
+        trigger_mode = self._live_mode() == "trigger"
+        starting = bool(getattr(self, "_starting", False))
+        running = self._started or starting
         for start, pause, stop in (
             (self.start_btn, self.pause_btn, self.stop_btn),
         ):
-            start.setEnabled(not self._started)
-            pause.setEnabled(self._started)
-            stop.setEnabled(self._started)
+            start.setEnabled(not running)
+            pause.setEnabled(self._started and not trigger_mode)
+            stop.setEnabled(running)
             pause.setText("恢复" if paused else "暂停")
+        for name in ("live_mode_combo", "engine_combo", "reload_engine_btn"):
+            widget = getattr(self, name, None)
+            if widget is not None:
+                widget.setEnabled(not running)
         # 功能条：主键合一（开始/暂停/继续），停止单独用方形键，不重复表达同一件事
-        running = self._started
-        self.mini_start.setText(
-            "继续" if (running and paused) else ("暂停" if running else "开始"))
-        self.mini_start.setIcon(glyphs.icon(
-            "pause" if (running and not paused) else "play", "#FBF3F0", 12))
-        self.mini_start.setToolTip(
-            "恢复运行" if (running and paused) else
-            ("暂停（译文保留）" if running else "开始实时翻译"))
+        if starting:
+            self.mini_start.setText("准备中")
+            self.mini_start.setIcon(glyphs.icon("play", "#FBF3F0", 12))
+            self.mini_start.setToolTip("正在加载引擎，加载完成后自动开始")
+            self.mini_start.setEnabled(False)
+        elif self._started and trigger_mode:
+            self.mini_start.setText("按键触发")
+            self.mini_start.setIcon(glyphs.icon("play", "#FBF3F0", 12))
+            self.mini_start.setToolTip(
+                f"按键触发中：按住{trigger_label(self.cfg.get('peek_trigger'))}读取翻译")
+            self.mini_start.setEnabled(False)
+        else:
+            self.mini_start.setEnabled(True)
+            self.mini_start.setText(
+                "继续" if (self._started and paused) else ("暂停" if self._started else "开始"))
+            self.mini_start.setIcon(glyphs.icon(
+                "pause" if (self._started and not paused) else "play", "#FBF3F0", 12))
+            self.mini_start.setToolTip(
+                "恢复运行" if (self._started and paused) else
+                ("暂停（译文保留）" if self._started else "开始实时翻译"))
         self.mini_stop.setEnabled(running)
         self._sync_mini_state()
 
@@ -1159,11 +1588,25 @@ class ControlPanel(QMainWindow):
 
         # —— 01 目标：选窗口、定语言与场景 ——
         s1 = Section("01", "目标", "TARGET")
+        s1.add(label("读取方式", "rowlabel"))
+        s1.gap(6)
+        self.live_mode_combo = ComboBox()
+        self.live_mode_combo.addItem("连续实时（画面变化自动翻译）", "continuous")
+        self.live_mode_combo.addItem("按键触发（按住触发键才读取翻译）", "trigger")
+        midx = self.live_mode_combo.findData(self.cfg.get("live_mode", "continuous"))
+        self.live_mode_combo.setCurrentIndex(max(0, midx))
+        self.live_mode_combo.currentIndexChanged.connect(self._toggle_live_mode)
+        s1.add(self.live_mode_combo)
+        s1.gap(6)
+        self.live_mode_note = label("", "faint")
+        self.live_mode_note.setWordWrap(True)
+        s1.add(self.live_mode_note)
+        s1.gap(10)
         s1.add(label("目标窗口", "rowlabel"))
         s1.gap(6)
         r1 = QHBoxLayout()
         r1.setSpacing(8)
-        self.window_combo = QComboBox()
+        self.window_combo = ComboBox()
         r1.addWidget(self.window_combo, 1)
         self.refresh_btn = QPushButton("刷新")
         self.refresh_btn.setObjectName("ghost")
@@ -1172,12 +1615,39 @@ class ControlPanel(QMainWindow):
         s1.add_layout(r1)
         s1.gap(10)
 
+        s1.add(label("翻译区域", "rowlabel"))
+        s1.gap(6)
+        self.region_check = QCheckBox("开启区域框，只翻译框内")
+        self.region_check.setToolTip(
+            "勾上后屏幕上长期显示一个虚线框：拖四条边改大小，拖左上角标签整块移动。\n"
+            "框内每帧都翻译，框外不动；框中间的鼠标点击会穿透到下面的窗口。\n"
+            "框本身对抓屏隐身，不会被当成画面里的线条。")
+        s1.add(self.region_check)
+        s1.gap(6)
+        rr = QHBoxLayout()
+        rr.setSpacing(8)
+        self.region_btn = QPushButton("框选区域…")
+        self.region_btn.setObjectName("ghost")
+        self.region_btn.setToolTip(
+            "在屏幕上拖出一块矩形，实时翻译只处理这块区域；Esc 取消。"
+            "区域钉在屏幕上，不跟随窗口移动。")
+        rr.addWidget(self.region_btn)
+        self.region_label = label("整个窗口", "faint")
+        rr.addWidget(self.region_label, 1)
+        s1.add_layout(rr)
+        s1.gap(6)
+        rnote = label("区域优先于窗口，开了区域就不必再挑窗口；被别的窗口挡住时，"
+                      "翻的就是挡住它的内容。", "faint")
+        rnote.setWordWrap(True)
+        s1.add(rnote)
+        s1.gap(10)
+
         r2 = QHBoxLayout()
         r2.setSpacing(10)
         cl = QVBoxLayout()
         cl.setSpacing(6)
         cl.addWidget(label("目标语言", "rowlabel"))
-        self.lang_combo = QComboBox()
+        self.lang_combo = ComboBox()
         self.lang_combo.addItem("中文", "zh")
         self.lang_combo.addItem("英文", "en")
         idx = self.lang_combo.findData(self.cfg["target_lang"])
@@ -1186,7 +1656,7 @@ class ControlPanel(QMainWindow):
         cs = QVBoxLayout()
         cs.setSpacing(6)
         cs.addWidget(label("场景", "rowlabel"))
-        self.scene_combo = QComboBox()
+        self.scene_combo = ComboBox()
         self.scene_combo.addItem("游戏", "game")
         self.scene_combo.addItem("通用桌面", "desktop")
         sidx = self.scene_combo.findData(self.cfg["scene"])
@@ -1202,6 +1672,7 @@ class ControlPanel(QMainWindow):
         self.scene_note.setContentsMargins(0, 0, 0, 0)
         s1.add(self.scene_note)
         self._sync_scene_note()
+        self._sync_region_ui()
         lay.addWidget(s1)
         lay.addWidget(vspace(18))
 
@@ -1209,10 +1680,12 @@ class ControlPanel(QMainWindow):
         s2 = Section("02", "引擎", "ENGINE")
         r3 = QHBoxLayout()
         r3.setSpacing(8)
-        self.engine_combo = QComboBox()
+        self.engine_combo = ComboBox()
         r3.addWidget(self.engine_combo, 1)
         self.reload_engine_btn = QPushButton("重载")
         self.reload_engine_btn.setObjectName("ghost")
+        self.reload_engine_btn.setToolTip(
+            "手动立即加载/重载所选引擎；通常点「开始翻译」时会自动按需加载")
         self.reload_engine_btn.setFixedWidth(54)
         r3.addWidget(self.reload_engine_btn)
         s2.add_layout(r3)
@@ -1242,6 +1715,12 @@ class ControlPanel(QMainWindow):
         self.engine_state = label("未加载本地模型", "meta")
         self.engine_state.setWordWrap(True)
         s2.add(self.engine_state)
+        self.keep_model_check = QCheckBox("停止后保留模型（下次开始秒进）")
+        self.keep_model_check.setChecked(bool(self.cfg.get("keep_model_on_stop", False)))
+        self.keep_model_check.setToolTip(
+            "不勾：点「停止」后卸载本地模型，释放显存/内存。\n"
+            "勾选：停止后模型继续驻留，下次点开始立即进入，但会一直占着内存/显存。")
+        s2.add(self.keep_model_check)
 
         # 内存告急时才有内容；平时是空标签，不占版式
         self.mem_note = label(
@@ -1262,7 +1741,7 @@ class ControlPanel(QMainWindow):
         rowp = QHBoxLayout()
         rowp.setSpacing(8)
         rowp.addWidget(label("呈现", "faint"))
-        self.peek_mode = QComboBox()
+        self.peek_mode = ComboBox()
         self.peek_mode.addItems(["原生覆盖", "行间注"])
         self.peek_mode.setCurrentIndex(
             0 if self.cfg.get("peek_mode", "native") == "native" else 1)
@@ -1298,7 +1777,7 @@ class ControlPanel(QMainWindow):
         rowk = QHBoxLayout()
         rowk.setSpacing(8)
         rowk.addWidget(label("覆盖贴条", "faint"))
-        self.skin_combo = QComboBox()
+        self.skin_combo = ComboBox()
         self.skin_combo.addItems(["替换式", "块底", "只换字"])
         self.skin_combo.setCurrentIndex(
             max(0, self._skins().index(self.cfg.get("overlay_skin", "slip"))
@@ -1387,7 +1866,52 @@ class ControlPanel(QMainWindow):
         inner.addWidget(self.stop_btn, 2)
         fl.addLayout(inner)
         outer.addWidget(footer)
+        self._sync_live_mode_ui()
         return page
+
+    def _live_mode(self) -> str:
+        return "trigger" if self.cfg.get("live_mode") == "trigger" else "continuous"
+
+    def _sync_live_mode_ui(self) -> None:
+        """读取方式切换后：说明文字、开始键文案、按钮可用性一起更新。"""
+        combo = getattr(self, "live_mode_combo", None)
+        if combo is not None:
+            idx = combo.findData(self._live_mode())
+            if idx >= 0 and combo.currentIndex() != idx:
+                combo.blockSignals(True)
+                combo.setCurrentIndex(idx)
+                combo.blockSignals(False)
+        note = getattr(self, "live_mode_note", None)
+        if note is not None:
+            if self._live_mode() == "trigger":
+                name = trigger_label(self.cfg.get("peek_trigger"))
+                note.setText(f"平时不抓屏、不翻译；按住{name}才读取当前画面并显示译文，"
+                             f"松开即隐藏。触发键在下方「屏幕阅读 → 触发」修改。")
+            else:
+                note.setText("画面一变就重新识别并翻译，适合字幕、直播、游戏对话。")
+        start = getattr(self, "start_btn", None)
+        if start is not None and not getattr(self, "_started", False):
+            if getattr(self, "_starting", False):
+                start.setText("准备中…")
+            else:
+                start.setText("开始按键翻译" if self._live_mode() == "trigger" else "开始翻译")
+
+    def _toggle_live_mode(self) -> None:
+        mode = "trigger" if self.live_mode_combo.currentData() == "trigger" else "continuous"
+        if mode == self.cfg.get("live_mode"):
+            self._sync_live_mode_ui()
+            return
+        self.cfg["live_mode"] = mode
+        save_config(self.cfg)
+        self._sync_live_mode_ui()
+        if getattr(self, "_started", False):
+            # 运行中切换：停掉当前流水线，由用户按新方式重新开始
+            self.on_stop()
+            if mode == "trigger":
+                name = trigger_label(self.cfg.get("peek_trigger"))
+                self._show_hint(f"已切到按键触发：点「开始按键翻译」后，按住{name}读取。", "ok")
+            else:
+                self._show_hint("已切回连续实时：点「开始翻译」即可。", "ok")
 
     def _sync_scene_note(self) -> None:
         if self.cfg["scene"] == "game":
@@ -1414,6 +1938,8 @@ class ControlPanel(QMainWindow):
 
     def _connect(self) -> None:
         self.refresh_btn.clicked.connect(self.refresh_windows)
+        self.region_btn.clicked.connect(self._pick_live_region)
+        self.region_check.toggled.connect(self._toggle_region)
         self.start_btn.clicked.connect(self.on_start)
         self.pause_btn.clicked.connect(self.on_pause)
         self.stop_btn.clicked.connect(self.on_stop)
@@ -1432,9 +1958,10 @@ class ControlPanel(QMainWindow):
         self.mgr.loading.connect(self.on_engine_loading)
         self.mgr.loaded.connect(self.on_engine_loaded)
         self.mgr.failed.connect(self.on_engine_failed)
-        self.mgr.unloaded.connect(self.refresh_engine_combo)
+        self.mgr.unloaded.connect(self._on_engine_unloaded)
+        self.keep_model_check.toggled.connect(self._toggle_keep_model_on_stop)
 
-        self.pipeline.items_ready.connect(self.overlay.set_items)
+        self.pipeline.items_ready.connect(self._on_items_ready)
         self.pipeline.stats_ready.connect(self.on_stats)
         self.pipeline.status.connect(self.on_status)
         self.pipeline.warn.connect(self.on_warn)
@@ -1452,6 +1979,8 @@ class ControlPanel(QMainWindow):
         self.peek_now.clicked.connect(lambda: self.peek.refresh(manual=True))
         self.trigger_btn.clicked.connect(self._start_trigger_capture)
         self.peek.captured.connect(self._on_trigger_captured)
+        self.peek.live_pressed.connect(self._on_live_pressed)
+        self.peek.live_released.connect(self._on_live_released)
         self.sup_check.toggled.connect(self._toggle_supervisor)
         self.supervisor.status.connect(self.sup_state.setText)
         self.watcher.focus_changed.connect(self._on_focus_event)
@@ -1512,12 +2041,16 @@ class ControlPanel(QMainWindow):
                 "bar": self.dock.bar.isVisible(),
                 "minimized": self.isMinimized(),
                 "overlay": self.overlay.isVisible(),
+                "frame": bool(self._region_frame is not None
+                              and self._region_frame.isVisible()),
             }
         self.dock.suspend()
         self.mini.hide()
         # 实时覆盖层也是自己的窗口：框选时必须一起让位，否则译文会连同
         # 原界面一起被截进选区，识别出一堆自家文字。
         self.overlay.hide()
+        # 区域框虽然对抓屏隐身，但它会浮在冻结底图上面（都是置顶窗），先收起来
+        self._hide_region_frame()
         self.hide()
 
     def _restore_after_snip(self, restore: bool) -> None:
@@ -1545,6 +2078,8 @@ class ControlPanel(QMainWindow):
             # 实时翻译还在跑：把覆盖层放回原位，位置由 on_geometry 维护
             self.overlay.show()
             self.overlay.raise_()
+        if prev.get("frame") and self._region_active():
+            self._show_region_frame()
 
     # ---------------- 本地引擎 ----------------
     def refresh_engine_combo(self) -> None:
@@ -1553,90 +2088,122 @@ class ControlPanel(QMainWindow):
         self.engine_combo.addItem("仅术语词表（不加载模型）", "")
         src = self.cfg["source_lang"]
         tgt = self.cfg["target_lang"]
-        for spec in for_pair(src, tgt):
-            if spec.builtin:
-                continue
-            mark = "" if spec.installed else "（未下载）"
-            self.engine_combo.addItem(f"{spec.name}{mark}", spec.id)
         active = self.mgr.spec.id if self.mgr.spec is not None else ""
         # 模型正在后台加载时 mgr.spec 还是空，这时不要把握手选中的值弹回第一项
         if not active:
             active = self.cfg.get("local_model") or ""
+        for spec in for_pair(src, tgt):
+            if spec.builtin:
+                continue
+            # 没下载的候选只放在「模型」页供下载；实时引擎框只列当前可用的。
+            # 例外：当前已选中的那个仍保留并标「未下载」，否则配置里的选择会
+            # 被悄悄弹回「仅术语词表」，用户看不出为什么引擎没加载。
+            if not spec.installed and spec.id != active:
+                continue
+            mark = "" if spec.installed else "（未下载）"
+            self.engine_combo.addItem(f"{spec.name}{mark}", spec.id)
         idx = self.engine_combo.findData(active)
         self.engine_combo.setCurrentIndex(max(0, idx))
         self.engine_combo.blockSignals(False)
 
-    def _autoload_model(self) -> None:
-        self.refresh_engine_combo()
-        # 本地 NMT 常驻 0.6–1.5 GB。提交余量不够就明说，别硬上——
-        # 抢不到时是原生 abort，用户只看到窗口一闪。
-        if self._commit_mb < MODEL_MIN_MB:
-            self.engine_state.setText(
-                f"可用内存只剩 {self._commit_mb} MB，本地模型暂不自动加载。")
-            if hasattr(self, "mem_note"):
-                self.mem_note.show()
+    def _selected_model_id(self) -> str:
+        """配置里当前选中的本地模型 id；空串 = 仅术语词表。"""
+        return str(self.cfg.get("local_model") or "")
+
+    def _sync_engine_idle_state(self) -> None:
+        """待机时的引擎状态行：说明所选项会在点开始翻译时才加载。"""
+        state = getattr(self, "engine_state", None)
+        if state is None:
             return
-        mid = self.cfg.get("local_model") or ""
+        mid = self._selected_model_id()
         spec = by_id(mid) if mid else None
-        if spec is None or not spec.installed:
-            best = self._preferred_default()
-            if best is not None:
-                mid = best.id
+        if spec is None or spec.builtin:
+            text = "仅术语词表（不加载模型）· 点「开始翻译」后运行"
+        elif not spec.installed:
+            text = f"{spec.name} 尚未下载，请在「模型」页下载后再开始。"
+        else:
+            text = f"已选择 {spec.name} · 点「开始翻译」时加载"
+        state.setObjectName("meta")
+        state.setText(text)
+        self._repolish(state)
+
+    def _on_engine_unloaded(self) -> None:
+        self.service.primary = self._build_cloud()
+        self.refresh_engine_combo()
+        if not self._started and not self._starting:
+            self._sync_engine_idle_state()
+        models_page = getattr(self, "models_page", None)
+        if models_page is not None:
+            if hasattr(models_page, "refresh_selection"):
+                models_page.refresh_selection()
             else:
-                self.engine_state.setText(
-                    "还没有本地翻译模型。到「模型」页下载一个，即可全程离线翻译。")
-                return
-        self.mgr.load_async(mid)
+                models_page.refresh_all()
 
-    def _preferred_default(self):
-        """没有显式选择时挑默认引擎。
-
-        有 NVIDIA 卡时优先 llama_server 批量模型：CUDA 一次能吞整屏 40+ 行
-        （实测 0.2–0.8s），而"速度优先"会选中 CPU 版 ONNX——它整屏要 3s 以上。
-        没卡就退回原来的速度优先，别让用户白等 NLLB。
-        """
-        pair = (self.cfg["source_lang"], self.cfg["target_lang"])
-        try:
-            from .models.llama_server import backends
-            cands = backends()
-            if cands and cands[0][0] == "cuda":
-                gpu = [m for m in for_pair(*pair)
-                       if m.installed and not m.builtin and m.runtime == "llama_server"]
-                if gpu:
-                    return max(gpu, key=lambda m: (m.quality, m.speed))
-        except Exception:
-            pass
-        return self.mgr.best_for(*pair)
+    def _toggle_keep_model_on_stop(self, checked: bool) -> None:
+        self.cfg["keep_model_on_stop"] = bool(checked)
+        save_config(self.cfg)
 
     def on_engine_selected(self) -> None:
-        mid = self.engine_combo.currentData()
-        if not mid:
-            self.mgr.unload()
-            self.cfg["local_model"] = ""
-            save_config(self.cfg)
-            self.service.primary = self._build_cloud()
-            self.engine_state.setText("仅用术语词表：覆盖常见界面用语，其余保持原文。")
-            return
+        mid = self.engine_combo.currentData() or ""
         self.on_engine_requested(mid)
 
     def on_engine_requested(self, mid: str) -> None:
-        spec = by_id(mid)
-        if spec is None:
-            return
-        if not spec.installed:
-            self.tabs.setCurrentIndex(self.tabs.index_of(self.models_page))
-            self.engine_state.setText(f"{spec.name} 尚未下载，请在模型页下载后再选。")
-            self.refresh_engine_combo()
-            return
+        """选中引擎：只保存选择，不立刻加载/重载；真正加载发生在开始翻译时。"""
+        mid = str(mid or "")
+        if mid:
+            spec = by_id(mid)
+            if spec is None:
+                return
+            if not spec.installed:
+                self.tabs.setCurrentIndex(self.tabs.index_of(self.models_page))
+                self.engine_state.setText(f"{spec.name} 尚未下载，请在模型页下载后再选。")
+                self.refresh_engine_combo()
+                return
+            name = spec.name
+        else:
+            name = "仅术语词表"
         self.cfg["local_model"] = mid
         save_config(self.cfg)
-        self.mgr.load_async(mid)
+        was_running = self._started or self._starting
+        if not was_running:
+            loaded_same = (bool(mid) and self.mgr.engine is not None
+                           and self.mgr.spec is not None and self.mgr.spec.id == mid)
+            if not loaded_same and (self.mgr.engine is not None or self.mgr.spec is not None):
+                self.mgr.unload()       # 只释放旧模型，不加载新模型
+            if not loaded_same:
+                self.service.primary = self._build_cloud()
+                self._sync_engine_idle_state()
+                self._show_hint(f"已选择 {name}：点「开始翻译」时加载。", "ok")
+        else:
+            self._show_hint(f"已选择 {name}：停止后重新开始生效。", "ok")
+        self.refresh_engine_combo()
+        models_page = getattr(self, "models_page", None)
+        if models_page is not None and hasattr(models_page, "refresh_selection"):
+            models_page.refresh_selection()
 
     def on_reload_engine(self) -> None:
-        mid = self.engine_combo.currentData()
-        if mid:
-            self.mgr.unload()
-            self.mgr.load_async(mid)
+        """手动立即加载/重载所选引擎（显式按钮；正常流程由开始翻译触发）。"""
+        if self._started or self._starting:
+            return
+        mid = self._selected_model_id()
+        if not mid:
+            self._sync_engine_idle_state()
+            return
+        spec = by_id(mid)
+        if spec is None or spec.builtin:
+            return
+        if not spec.installed:
+            self._show_hint(f"{spec.name} 尚未下载，请到「模型」页下载。", "warn",
+                            mini_text="模型未下载", source="engine")
+            return
+        if self._commit_mb < MODEL_MIN_MB:
+            self._show_hint(f"可用内存只剩 {self._commit_mb} MB，本地模型暂不加载。",
+                            "warn", mini_text="内存不足", source="engine")
+            if hasattr(self, "mem_note"):
+                self.mem_note.show()
+            return
+        self.mgr.unload()
+        self.mgr.load_async(mid)
 
     def on_engine_loading(self, name: str) -> None:
         self.engine_state.setObjectName("meta")
@@ -1656,14 +2223,38 @@ class ControlPanel(QMainWindow):
         self._repolish(self.engine_state)
         self.refresh_engine_combo()
         self._clear_mini_error("engine")
+        if self._starting and self._pending_start is not None:
+            loaded_id = spec.id if spec is not None else None
+            if self._starting_model is None or loaded_id == self._starting_model:
+                prep = self._pending_start
+                self._pending_start = None
+                self._starting_model = None
+                self._starting = False
+                self._start_pipeline(prep)
+        models_page = getattr(self, "models_page", None)
+        if models_page is not None:
+            if hasattr(models_page, "refresh_selection"):
+                models_page.refresh_selection()
+            else:
+                models_page.refresh_all()
 
     def on_engine_failed(self, msg: str) -> None:
+        was_starting = self._starting
+        if self._starting or self._pending_start is not None:
+            self._starting = False
+            self._pending_start = None
+            self._starting_model = None
+            self.peek.set_live_armed(False)
+            self.pill.set_state("idle", "待机")
         self.service.primary = self._build_cloud()
         self.engine_state.setObjectName("warn")
         self.engine_state.setText(msg)
         self._repolish(self.engine_state)
         self.refresh_engine_combo()
         self._show_hint(msg, "warn", mini_text="引擎加载失败", source="engine")
+        if was_starting:
+            self._sync_buttons()
+            self._sync_live_mode_ui()
 
     @staticmethod
     def _repolish(w) -> None:
@@ -1687,7 +2278,7 @@ class ControlPanel(QMainWindow):
                 if w.hwnd == old_hwnd:
                     self.window_combo.setCurrentIndex(i)
                     break
-        if not self._windows:
+        if not self._windows and not self._region_active():
             self._show_hint("没有找到可用窗口，先把目标窗口还原出来再点刷新。")
         self._sync_target()
 
@@ -1732,56 +2323,203 @@ class ControlPanel(QMainWindow):
         )
 
     def on_start(self) -> None:
-        if self._started:
+        if self._started or self._starting:
             return
-        idx = self.window_combo.currentIndex()
-        if idx < 0 or idx >= len(self._windows):
-            self._show_hint("先选一个窗口。", "warn",
-                            mini_text="未选择窗口", source="target")
-            return
-        info = self._windows[idx]
-        rect = win32.get_window_rect(info.hwnd)
-        if rect is None:
-            # 窗口列表可能是几分钟前刷的；目标关了就先刷新一次，
-            # 原 hwnd 还在就继续，找不到才让用户重选。
-            self.refresh_windows()
-            info = next((w for w in self._windows if w.hwnd == info.hwnd), None)
-            if info is not None:
-                rect = win32.get_window_rect(info.hwnd)
-        if info is None or rect is None:
-            self._show_hint("目标窗口已关闭，请重新选一个窗口。", "warn",
-                            mini_text="目标已关闭", source="target")
-            return
-        info = win32.WindowInfo(info.hwnd, info.title, rect)
+        region = self._live_region if self._region_on else None
+        if region is not None and not self._live_region_ok(region):
+            # 布局变了：区域已不可用，退回窗口模式，别让用户对着空覆盖层发呆
+            self._live_region = None
+            self._region_on = False
+            self.cfg["live_region"] = None
+            self.cfg["live_region_on"] = False
+            save_config(self.cfg)
+            self._hide_region_frame()
+            self._sync_region_ui()
+            self._sync_target()
+            self._show_hint("之前框选的区域已不在屏幕上（显示器布局变了？），"
+                            "改用整个窗口；需要的话重新框选。",
+                            "warn", mini_text="区域已失效", source="target")
+            region = None
+
+        info = None
+        if region is None:
+            idx = self.window_combo.currentIndex()
+            if idx < 0 or idx >= len(self._windows):
+                self._show_hint("先选一个窗口。", "warn",
+                                mini_text="未选择窗口", source="target")
+                return
+            info = self._windows[idx]
+            rect = win32.get_window_rect(info.hwnd)
+            if rect is None:
+                # 窗口列表可能是几分钟前刷的；目标关了就先刷新一次，
+                # 原 hwnd 还在就继续，找不到才让用户重选。
+                self.refresh_windows()
+                info = next((w for w in self._windows if w.hwnd == info.hwnd), None)
+                if info is not None:
+                    rect = win32.get_window_rect(info.hwnd)
+            if info is None or rect is None:
+                self._show_hint("目标窗口已关闭，请重新选一个窗口。", "warn",
+                                mini_text="目标已关闭", source="target")
+                return
+            info = win32.WindowInfo(info.hwnd, info.title, rect)
+            x, y, w, h = rect
+        else:
+            x, y, w, h = region
         self._clear_mini_error()
 
         # rect 是物理像素：screenAt 只认逻辑坐标，缩放屏上右下角的物理中心
         # 会落到逻辑范围外返回 None，多屏时选错屏 → dpr 错 → 覆盖层错位。
-        screen = screen_at_physical(
-            int(rect[0] + rect[2] / 2), int(rect[1] + rect[3] / 2))
+        screen = screen_at_physical(int(x + w / 2), int(y + h / 2))
         dpr = screen.devicePixelRatio() if screen else 1.0
         if dpr <= 0:
             dpr = 1.0
 
-        x, y, w, h = rect
+        prep = {
+            "info": info, "region": region,
+            "x": x, "y": y, "w": w, "h": h,
+            "screen": screen, "dpr": dpr,
+        }
+        mid = self._selected_model_id()
+        spec = by_id(mid) if mid else None
+        if spec is not None and not spec.builtin:
+            if spec.kind != "nmt":
+                self._show_hint(f"{spec.name} 不是翻译模型，不能作为实时引擎。",
+                                "warn", mini_text="引擎不可用", source="engine")
+                return
+            if not spec.installed:
+                self._show_hint(f"{spec.name} 尚未下载，请先到「模型」页下载。",
+                                "warn", mini_text="模型未下载", source="engine")
+                self._sync_engine_idle_state()
+                return
+            loaded = (self.mgr.engine is not None and self.mgr.spec is not None
+                      and self.mgr.spec.id == spec.id and not self.mgr.busy)
+            if not loaded:
+                if self._commit_mb < MODEL_MIN_MB:
+                    msg = (f"可用内存只剩 {self._commit_mb} MB，本地模型暂不加载；"
+                           "请先关掉一些程序，或在引擎框选「仅术语词表」。")
+                    self.engine_state.setObjectName("warn")
+                    self.engine_state.setText(msg)
+                    self._repolish(self.engine_state)
+                    self._show_hint(msg, "warn", mini_text="内存不足", source="engine")
+                    if hasattr(self, "mem_note"):
+                        self.mem_note.show()
+                    return
+                # 会话式启动：等引擎真正就绪后才启动流水线/翻译膜/触发键
+                self._starting = True
+                self._pending_start = prep
+                self._starting_model = spec.id
+                self.pill.set_state("run", "准备中")
+                self.engine_state.setObjectName("meta")
+                self.engine_state.setText(f"开始前正在加载 {spec.name}…")
+                self._repolish(self.engine_state)
+                self._sync_buttons()
+                self._sync_live_mode_ui()
+                self._show_hint(
+                    f"正在加载 {spec.name}（首次需要几秒），加载完成后自动开始翻译。", "ok")
+                if not (self.mgr.busy and self.mgr.loading_id == spec.id):
+                    self.mgr.load_async(spec.id)
+                return
+        else:
+            # 仅术语词表：不加载任何本地模型；卸掉之前可能常驻的引擎
+            if self.mgr.busy or self.mgr.engine is not None or self.mgr.spec is not None:
+                self.mgr.unload()
+            self.service.primary = self._build_cloud()
+        self._start_pipeline(prep)
+
+    def _start_pipeline(self, prep: dict) -> None:
+        """真正开始实时会话：此时才显示覆盖层并启动流水线/翻译膜/触发键。"""
+        info = prep.get("info")
+        region = prep.get("region")
+        x, y, w, h = prep["x"], prep["y"], prep["w"], prep["h"]
+        screen = prep.get("screen")
+        dpr = float(prep.get("dpr") or 1.0)
+        trigger_mode = self._live_mode() == "trigger"
         self.overlay.setGeometry(QRect(int(x / dpr), int(y / dpr),
                                        int(w / dpr), int(h / dpr)))
-        self.overlay.show()
-        self.overlay.raise_()
+        if not trigger_mode:
+            self.overlay.show()
+            self.overlay.raise_()
 
         self.service.primary = self.mgr.engine or self._build_cloud()
         self.pipeline.set_target_lang(self.cfg["target_lang"])
         self.pipeline.set_scene(self.cfg["scene"])
-        self.pipeline.start(info.hwnd, dpr)
-
+        self.pipeline.start(info.hwnd if info is not None else None, dpr,
+                            region=region, trigger_mode=trigger_mode)
+        self._run_region = region
         self._started = True
         self._regions = 0
         self.pause_btn.setText("暂停")
+        # OCR 会话也推迟到第一次真正开始翻译时再预热
+        threading.Thread(target=warm_ocr, daemon=True).start()
         self._sync_buttons()
         self._sync_target()
-        self.pill.set_state("run", "运行中")
-        self._show_hint("")
-        self._warn_if_fullscreen(info, screen)
+        self._activate_screen_reading()
+        if trigger_mode:
+            # 武装触发键：平时不抓屏；按住才抓一帧并整帧重读，松开隐藏
+            self.peek.set_live_armed(True)
+            self.pill.set_state("run", "按键待命")
+            name = trigger_label(self.cfg.get("peek_trigger"))
+            self._show_hint(f"按键触发：按住{name}读取当前画面，松开隐藏。", "ok")
+        else:
+            self.pill.set_state("run", "运行中")
+            self._show_hint("")
+        if region is not None:
+            self._show_region_frame()
+        if info is not None:
+            self._warn_if_fullscreen(info, screen)
+
+    def _activate_screen_reading(self) -> None:
+        """按会话启动翻译膜/学习模式/监督；配置只是偏好，没开始就绝不启动。"""
+        if self.cfg.get("learning_enabled"):
+            if hasattr(self.study_page, "set_clicked"):
+                self.study_page.set_clicked(True)
+            self.peek.set_enabled(True)
+            self.peek.set_learning(True)
+        elif self.cfg.get("peek_enabled"):
+            self.peek.set_enabled(True)
+        if self.cfg.get("supervisor_enabled"):
+            self.supervisor.set_enabled(True)
+        self._sync_events_channel()
+
+    def _deactivate_screen_reading(self) -> None:
+        """停止会话：关闭翻译膜/学习/监督，事件通道随 _started=False 一并停掉。"""
+        self.peek.set_live_armed(False)
+        mem = getattr(self.peek, "mem", None)
+        if mem is not None and getattr(mem, "learning", False):
+            try:
+                self.peek.set_learning(False)
+            except Exception:
+                pass
+        self.peek.set_enabled(False)
+        if self.cfg.get("supervisor_enabled"):
+            self.supervisor.set_enabled(False)
+        self._sync_events_channel()
+
+    def _on_items_ready(self, items) -> None:
+        """流水线译文上屏。按键触发模式松手后的迟到结果直接丢掉，不把覆盖层弹出来。"""
+        items = list(items or [])
+        if self._started and self._live_mode() == "trigger":
+            if not self.overlay.isVisible():
+                return
+            if items:
+                self.pill.set_state("run", "已读取")
+        self.overlay.set_items(items)
+
+    def _on_live_pressed(self) -> None:
+        if not self._started or self._live_mode() != "trigger":
+            return
+        self.overlay.clear_items()
+        self.overlay.show()
+        self.overlay.raise_()
+        self.pipeline.trigger_once()
+        self.pill.set_state("run", "读取中")
+
+    def _on_live_released(self) -> None:
+        if not self._started or self._live_mode() != "trigger":
+            return
+        self.overlay.clear_items()
+        self.overlay.hide()
+        self.pill.set_state("run", "按键待命")
 
     def _warn_if_fullscreen(self, info, screen) -> None:
         """目标窗口铺满整个显示器时提示：独占全屏看不到覆盖层。
@@ -1803,7 +2541,7 @@ class ControlPanel(QMainWindow):
                 "warn", mini_text="全屏可能看不到覆盖层", source="screen")
 
     def on_pause(self) -> None:
-        if not self._started:
+        if not self._started or self._live_mode() == "trigger":
             return
         paused = self.pause_btn.text() == "暂停"
         self.pipeline.set_paused(paused)
@@ -1820,14 +2558,34 @@ class ControlPanel(QMainWindow):
             self._show_hint("")
 
     def on_stop(self) -> None:
+        was_starting = self._starting
+        self._started = False
+        self._starting = False
+        self._pending_start = None
+        self._starting_model = None
+        self.peek.set_live_armed(False)
         self.pipeline.stop()
         self.overlay.clear_items()
         self.overlay.hide()
-        self._started = False
+        self._deactivate_screen_reading()
+        self._run_region = None
         self._regions = 0
-        if self._mini_error_source in ("target", "screen", "fatal", "hint"):
+        if was_starting:
+            self._clear_mini_error("engine")
+            self._show_hint("已取消开始。", "ok")
+        elif self._mini_error_source in ("target", "screen", "fatal", "hint"):
             self._clear_mini_error(self._mini_error_source)
+        # 停止会话默认卸载模型释放显存/内存；只有显式勾选「停止后保留模型」才常驻。
+        # 正在准备中停止也走卸载：unload 会递增代号，把在途加载结果作废并关闭。
+        if was_starting or not bool(self.cfg.get("keep_model_on_stop", False)):
+            self.mgr.unload()
+        elif self.mgr.engine is not None:
+            self.service.primary = self.mgr.engine
+        else:
+            self.service.primary = self._build_cloud()
+            self._sync_engine_idle_state()
         self._sync_buttons()
+        self._sync_live_mode_ui()
         self.pill.set_state("idle", "待机")
         for k in ("帧率", "差分", "OCR", "区域", "命中", "引擎"):
             self.stat_grid.set(k, "—")
@@ -1844,6 +2602,8 @@ class ControlPanel(QMainWindow):
         self.overlay.setGeometry(QRect(int(x / dpr), int(y / dpr),
                                        int(w / dpr), int(h / dpr)))
         self.overlay.raise_()
+        if self._region_frame is not None and self._region_frame.isVisible():
+            self._region_frame.raise_()   # 覆盖层刚抬过，框得再抬回来
 
     def on_stats(self, s: dict) -> None:
         eng = str(s.get("engine", "-"))
@@ -2000,21 +2760,24 @@ class ControlPanel(QMainWindow):
             self.peek.refresh_if_holding()
 
     def _restore_lab_features(self) -> None:
-        # 学习模式隐含膜：先把膜补上，再恢复学习，避免只亮行间注
+        """只恢复界面勾选与配置偏好；翻译膜/学习/监督/事件通道等开始翻译后再启动。"""
+        # 学习模式隐含膜：先把配置与勾选补上，但不在此处激活翻译膜
         if self.cfg.get("learning_enabled") and not self.cfg.get("peek_enabled"):
             self.cfg["peek_enabled"] = True
             save_config(self.cfg)
             self.peek_check.blockSignals(True)
             self.peek_check.setChecked(True)
             self.peek_check.blockSignals(False)
-        if self.cfg.get("peek_enabled"):
-            self.peek.set_enabled(True)
-        if self.cfg.get("supervisor_enabled"):
-            self.supervisor.set_enabled(True)
         if self.cfg.get("learning_enabled"):
-            self.study_page.set_clicked(True)     # 只同步勾选，副作用在下面统一做
-            self.peek.set_learning(True)
-        self._sync_events_channel()
+            self.study_page.set_clicked(True)     # 只同步勾选，不触发副作用
+        if hasattr(self, "sup_state"):
+            if self.cfg.get("supervisor_enabled"):
+                self.sup_state.setText("已启用（开始翻译后生效）")
+            else:
+                self.sup_state.setText("未启用")
+        self.refresh_engine_combo()
+        self._sync_engine_idle_state()
+        self._sync_events_channel()           # 未开始 → 事件通道保持待机
 
     def _toggle_peek_tray(self, on: bool) -> None:
         self.peek_check.setChecked(bool(on))
@@ -2036,6 +2799,10 @@ class ControlPanel(QMainWindow):
         except Exception:
             log.warning("保存 mini 状态失败", exc_info=True)
         steps = (
+            ("region_pick", lambda: self._region_pick.close()
+             if self._region_pick is not None else None),
+            ("region_frame", lambda: self._region_frame.close()
+             if self._region_frame is not None else None),
             ("hover", lambda: self.hover.shutdown()),
             ("lens", lambda: self.lens.shutdown()),
             ("pipeline", lambda: self.pipeline.stop()),

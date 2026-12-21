@@ -36,10 +36,35 @@
 | text | `.txt` `.strings` `.lang` | 按行存放的脚本 |
 | marshal | `.rxdata` `.rvdata` `.rvdata2` | RPG Maker XP / VX / VX Ace（纯 Python Marshal 子集） |
 | locres | `.locres` | Unreal Engine 编译本地化资源（v0–v3） |
+| renpy_tl | `.rpy` | Ren'Py 译文文件（`translate` 块 / `old`-`new`） |
+| texture | `.png` `.jpg` `.jpeg` `.bmp` `.webp` | 贴图里画死的字（OCR → 擦除 → 回写） |
+| **po** | `.po` `.pot` | gettext 语言包（含 msgctxt / 复数 / 多行，跳过 fuzzy） |
+| **xml** | `.xml` `.resx` | Android `strings.xml`、.NET `.resx`、通用 `<string>`/`<value>` 节点 |
+| **yaml** | `.yaml` `.yml` | YAML 语言表（`key: value` 标量，保留注释/缩进） |
+| **ini** | `.ini` `.cfg` `.conf` | INI 配置里的 UI 文本（section 作上下文） |
+| **lua** | `.lua` | Lua 表里的字符串赋值（`key = "..."`） |
+| **apple_strings** | `.strings` | Apple `"key" = "value";`，与逐行 text 靠内容嗅探区分 |
 
 两个二进制适配器都带**写后自检**：序列化完立刻重新解析、逐字段比对，
 不一致就拒绝落盘。`python -m tools.gametrans selftest` 用合成文件验证
-恒等往返（读→写字节不变）与翻译往返，不需要任何真实游戏资源。
+恒等往返（读→写字节不变）、翻译往返、编码保留与 `.strings` 嗅探消歧，
+不需要任何真实游戏资源。
+
+**格式识别准确性**：`pick()` 先按扩展名筛候选；同一扩展名有多个适配器时
+（目前仅 `.strings` = 逐行 text / Apple 赋值），按各适配器 `sniff()` 的内容
+置信度选择。Apple 适配器见到成行的 `"k" = "v";` 就胜出，否则保持老的逐行
+行为——老文件判定不变。
+
+**编码兼容性**：文本适配器统一经 `encoding.py` 探测——有 BOM 认 BOM（含
+UTF-16 字节序），无 BOM 先试 UTF-8 严格解码，再在 cp932 / GB18030 / Big5 /
+cp1252 / latin-1 间按「自然语言词形 + 控制字符占比」打分选最优。探测结果
+（编码 + BOM + 换行风格）随句柄带到回写，**原样保留**：补丁文件与原文件只在
+译文处不同。老游戏常见的 Shift-JIS 日文、GBK 中文不再整文件跳过。
+
+**编码降级边界**：日译中时目标汉字可能超出原编码（cp932 表示不了「译」字）。
+这种情况下回写自动升级到 UTF-8 + BOM，保证补丁能产出、不中途抛异常；但游戏
+引擎若按 cp932 读取会乱码——要让这类游戏真正显示中文，得改引擎字库读取逻辑，
+超出本工具范围。补丁的 `extract-report.md` 会记下原编码，便于定位这类文件。
 
 ## 二、数据契约
 
@@ -91,7 +116,11 @@ python -m tools.gametrans demo --dir "%TEMP%\gt_demo"
 # 0b. 二进制适配器自检（Marshal 恒等往返 / locres v0-v3）
 python -m tools.gametrans selftest
 
-# 1. 抽取（默认扫 *.json *.csv *.tsv *.txt，二进制靠扩展名自动识别）
+# 1. 抽取（默认扫全部已登记格式，二进制靠扩展名自动识别）
+#    文本：json/csv/tsv/txt/strings/lang/po/pot/xml/resx/yaml/yml/ini/cfg/conf/lua/rpy
+#    二进制：json/rxdata/rvdata/rvdata2/locres + 贴图 png/jpg/jpeg/bmp/webp
+#    抽取后在 work 目录生成 extract-report.md：每个文件的适配器/编码/单元数 +
+#    全部解析失败与无适配器的文件，乱码或漏抽时先看它。
 python -m tools.gametrans extract "D:\Games\SomeGame" --work work\somegame
 
 # 2. 翻译（stub 用于验证流程，不出网不加载模型）

@@ -542,7 +542,7 @@ class TestPipelineRestart(unittest.TestCase):
             cache = TranslationCache(Path(td) / "cache.db")
             with mock.patch("app.pipeline.OcrEngine", return_value=object()):
                 p = Pipeline(cache)
-                p._ocr_q.put_nowait(_FrameJob([], np.zeros((2, 2, 4), np.uint8), 0, 0))
+                p._ocr_q.put_nowait(_FrameJob([], np.zeros((2, 2, 4), np.uint8), 0))
                 p._tx_q.put_nowait(_TextJob(1, 1, "old"))
                 p.start(None, 1.0)
                 self.assertEqual(p._epoch, 1)
@@ -1726,15 +1726,23 @@ class TestPeekVirtualDesktop(unittest.TestCase):
 
         ctrl = peek.PeekController(None, lambda: "zh")
         self.addCleanup(ctrl.mem.deleteLater)
-        with mock.patch.object(peek, "grab_screen",
-                               lambda: (np.zeros((8, 8, 4), np.uint8), 1.0)), \
+        grabbed = []
+
+        def fake_grab():
+            grabbed.append(1)
+            return np.zeros((8, 8, 4), np.uint8), 1.0
+
+        with mock.patch.object(peek, "grab_screen", fake_grab), \
                 mock.patch.object(peek, "foreground_rect",
                                   lambda: (100, 200, 300, 400)), \
                 mock.patch.object(peek.win32.user32, "GetSystemMetrics",
                                   side_effect=[-1920, 0, 3840, 1080]), \
                 mock.patch.object(ctrl, "_ensure_worker", lambda: None):
             ctrl.refresh()
-        self.assertEqual(ctrl._job[2], (2020, 200, 300, 400))
+            self.assertEqual(grabbed, [], "refresh 不应在调用线程里整屏抓取")
+            self.assertTrue(ctrl._pending_refresh)
+            job = ctrl._grab_job()
+        self.assertEqual(job[2], (2020, 200, 300, 400))
 
     def test_word_click_reports_global_coordinates(self):
         from app import peek

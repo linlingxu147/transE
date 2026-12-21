@@ -15,10 +15,9 @@ import threading
 
 from PySide6.QtCore import QObject, Signal
 
-from .uia_text import foreground_hwnd
+from .uia_text import configure_comtypes, foreground_hwnd
 
 # UIA 事件 ID
-EV_STRUCTURE = 20002
 EV_MENU = 20003
 EV_FOCUS = 20005
 EV_TEXT = 20015
@@ -31,7 +30,7 @@ class UiaEventWatcher(QObject):
     focus_changed = Signal(int)        # hwnd
     text_changed = Signal(int)         # hwnd
     window_opened = Signal(int)        # hwnd
-    structure_changed = Signal(int)
+    failed = Signal(str)               # UIA 加载/订阅失败的原因（给界面报状态用）
 
     def __init__(self):
         super().__init__()
@@ -60,6 +59,10 @@ class UiaEventWatcher(QObject):
         return bool(self._thread and self._thread.is_alive()
                     and not self._stop.is_set())
 
+    @property
+    def error(self) -> str:
+        return self._error
+
     def stop(self):
         """只发信号：COM 对象属于 MTA 线程，跨线程调它会崩（0xC0000005）。"""
         for tok in self._stops:
@@ -78,17 +81,22 @@ class UiaEventWatcher(QObject):
                 sys.path.insert(0, vendor)
             sys.coinit_flags = 0
             ctypes.windll.ole32.CoInitializeEx(None, 0)   # MTA
+            configure_comtypes()      # 可写 gen 目录压过 vendor 旧包装，见 uia_text
             import comtypes
             import comtypes.client
-            from comtypes.gen import UIAutomationClient as UIA
+            # 走 GetModule 而不是直接 import comtypes.gen.*：vendor 里的旧包装
+            # 已被删掉、可写目录缺文件时，它能按当前系统 DLL 自动生成。
+            UIA = comtypes.client.GetModule("UIAutomationCore.dll")
             uia = comtypes.client.CreateObject(UIA.CUIAutomation, interface=UIA.IUIAutomation)
             self._uia = uia
+            self._error = ""
             self._register(uia, UIA)
             # 保持线程存活以接收回调
             while not token.wait(0.2):
                 pass
         except Exception as exc:
             self._error = f"{type(exc).__name__}: {exc}"
+            self.failed.emit(self._error)
         finally:
             # 退订与释放都留在本线程，别让主线程碰
             if uia is not None:
@@ -129,18 +137,10 @@ class UiaEventWatcher(QObject):
                 watcher.text_changed.emit(watcher._subscribed_hwnd)
                 return 0
 
-        class StructHandler(comtypes.COMObject):
-            _com_interfaces_ = [UIA.IUIAutomationStructureChangedEventHandler]
-
-            def HandleStructureChangedEvent(self, sender, changeType, runtimeId):
-                watcher.structure_changed.emit(watcher._subscribed_hwnd)
-                return 0
-
         self._focus_h = FocusHandler()
         self._window_h = WindowHandler()
         self._text_h = TextHandler()
-        self._struct_h = StructHandler()
-        self._handlers = [self._focus_h, self._window_h, self._text_h, self._struct_h]
+        self._handlers = [self._focus_h, self._window_h, self._text_h]
         uia.AddFocusChangedEventHandler(None, self._focus_h)
         uia.AddAutomationEventHandler(EV_WINDOW, uia.GetRootElement(),
                                       TREE_SUBTREE, None, self._window_h)
@@ -158,15 +158,10 @@ class UiaEventWatcher(QObject):
                         uia.RemoveAutomationEventHandler(EV_TEXT, self._prev_el, self._text_h)
                     except Exception:
                         pass
-                    try:
-                        uia.RemoveStructureChangedEventHandler(self._prev_el, None, self._struct_h)
-                    except Exception:
-                        pass
                 el = uia.ElementFromHandle(hwnd)
                 if el is None:
                     return
                 uia.AddAutomationEventHandler(EV_TEXT, el, TREE_SUBTREE, None, self._text_h)
-                uia.AddStructureChangedEventHandler(el, TREE_SUBTREE, None, self._struct_h)
                 self._prev_el = el
                 self._subscribed_hwnd = hwnd
             except Exception:

@@ -23,6 +23,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+from ..encoding import read_text as read_text_detected
+from ..encoding import write_text as write_text_detected
 from ..guard import is_translatable
 from ..units import Unit
 from .base import Adapter
@@ -52,12 +54,13 @@ class RenpyTlAdapter(Adapter):
     extensions = (".rpy",)
 
     def extract(self, path: Path, rel: str) -> tuple[list[Unit], Any]:
-        text = path.read_text(encoding="utf-8-sig", errors="replace")
+        tf = read_text_detected(path)
+        text = tf.text
         heads = list(_BLOCK.finditer(text))
         units: list[Unit] = []
         spots: list[dict] = []
         for k, m in enumerate(heads):
-            lang, block_id = m.group(1), m.group(2)
+            block_id = m.group(2)          # group(1) 是语言列，当前不按语言分支
             end = heads[k + 1].start() if k + 1 < len(heads) else len(text)
             body = text[m.end():end]
             base = m.end()
@@ -105,7 +108,7 @@ class RenpyTlAdapter(Adapter):
                     spots.append({"path": block_id, "start": s, "end": e,
                                   "src": src, "ref": text[s:e]})
                 break
-        return units, {"text": text, "spots": spots, "rel": rel}
+        return units, {"text": text, "spots": spots, "rel": rel, "tf": tf}
 
     def repack(self, doc: Any, tr: dict[str, str], out: Path) -> int:
         text = doc["text"]
@@ -120,5 +123,9 @@ class RenpyTlAdapter(Adapter):
             text = text[:start] + val + text[end:]
             n += 1
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(text, encoding="utf-8", newline="")
+        tf = doc.get("tf")
+        if tf is not None:
+            write_text_detected(out, tf, text)
+        else:
+            out.write_text(text, encoding="utf-8", newline="")
         return n

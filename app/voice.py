@@ -3,9 +3,15 @@
 一次开口就是一次事务：识别出原文 → 翻成目标语 → 发一条 result 给界面。
 识别和翻译都在本机跑，出网只发生在下载模型的时候。
 
+流式识别（Nemotron 3.5，见 asr_stream.py）还会多发一条 partial：边说边
+把当前预览（字幕条灰字）推给界面；等 Segmenter 收句（静音 / 松开 F8 /
+到最长时长）再定稿送翻译。整句识别（Qwen3-ASR 0.6B，见 asr_qwen3.py；
+或 Whisper）没有 partial，只在收句后出结果。
+语向支持中 / 英 / 日 / 俄 任意两两互译；自动判断时：中文→英文，其他→中文。
+
 两个音源各管一件事，这也是游戏里唯一靠谱的「语音分离」：
-- 麦克风 = 我。我的中文翻成英文，可选打进聊天框。
-- 系统回环 = 电脑正在放的声音，包含队友语音。队友的英文翻成中文，只上字幕。
+- 麦克风 = 我。我说的话按当前语向翻，可选打进聊天框。
+- 系统回环 = 电脑正在放的声音，包含队友语音。队友说的是反方向，只上字幕。
 游戏把所有人的语音混成一路输出，真正把「谁在说话」分开要靠声纹聚类，
 所以回环这一段先过音效筛，再做说话人判定，锁定对话人后只翻他。
 
@@ -24,16 +30,31 @@ from PySide6.QtCore import QObject, Signal
 
 from . import audio, typer
 from .asr import AsrEngine
+from .asr_qwen3 import Qwen3AsrEngine
+from .asr_stream import StreamingAsrEngine
 from .langdetect import detect
 from .models import by_id, for_pair, load_local
 from .speaker import SpeakerBook, SpeakerEmbedder, label_of
 from .translate import degenerate
 
-DIRECTIONS = {
-    "zh2en": ("zh", "en"),
-    "en2zh": ("en", "zh"),
-    "auto": ("", ""),
+# 核心四语：中 / 英 / 日 / 俄，任意两两互译，另留 auto 自动判断。
+CORE_LANGS = ("zh", "en", "ja", "ru")
+LANG_NAMES = {"zh": "中文", "en": "英文", "ja": "日语", "ru": "俄语"}
+# 顺序就是界面下拉的顺序：先按源语分组，再按目标语。
+DIRECTIONS: dict[str, tuple[str, str]] = {
+    f"{a}2{b}": (a, b) for a in CORE_LANGS for b in CORE_LANGS if a != b
 }
+DIRECTIONS["auto"] = ("", "")
+
+
+def pair_label(src: str, tgt: str) -> str:
+    """语向的显示名：中文→日语。"""
+    return f"{LANG_NAMES.get(src, src)}→{LANG_NAMES.get(tgt, tgt)}"
+
+
+def auto_target(src: str) -> str:
+    """自动判断语向时的目标语：听中文翻英文，听到其他语言一律翻中文。"""
+    return "en" if (src or "").startswith("zh") else "zh"
 
 # 音源：mic = 我说的，loop = 电脑放的（队友）
 SOURCE_LABELS = {"mic": "麦克风", "loop": "系统声音", "both": "两者"}
@@ -78,6 +99,7 @@ class VoiceService(QObject):
     asr_loading = Signal(str)
     asr_ready = Signal(str, float)         # 模型名（含后端）, 加载毫秒
     result = Signal(str, str, str, str)    # 原文, 译文, 耗时说明, 说话人
+    partial = Signal(str, str)             # 流式预览原文, 说话人（灰字）
     heard = Signal(str, str)               # 说话人, 说明（旁听，不翻译）
     speakers = Signal(object)              # [{idx,label,count,locked}]
     level = Signal(float)                  # 0..1，说话时供界面呼吸灯
@@ -172,14 +194,17 @@ class VoiceService(QObject):
         return ["loop"] if key == "loop" else ["mic"]
 
     def _focus(self) -> int:
+        raw = self.cfg.get("voice_focus", -1)
+        if raw in (None, ""):
+            return -1
         try:
-            return int(self.cfg.get("voice_focus", -1) or -1)
+            return int(raw)      # 0 是第一位说话人，不能用 `0 or -1` 吞掉
         except (TypeError, ValueError):
             return -1
 
     # ---------------- 模型 ----------------
     def _asr_engine(self) -> AsrEngine:
-        mid = self.cfg.get("voice_asr_model") or "whisper-small"
+        mid = self.cfg.get("voice_asr_model") or "nemotron-3.5-streaming-0.6b"
         dev = self.cfg.get("voice_device") or "cpu"
         key = (mid, dev)
         if self._asr is not None and self._asr_key == key:
@@ -191,7 +216,13 @@ class VoiceService(QObject):
             raise RuntimeError(f"{spec.name} 还没下载：到「模型」页下载后再开始")
         self.asr_loading.emit(spec.name)
         t0 = time.perf_counter()
-        eng = AsrEngine(spec, device=dev)
+        runtime = getattr(spec, "runtime", "")
+        if runtime == "sherpa_stream":
+            eng = StreamingAsrEngine(spec, device=dev)
+        elif runtime == "sherpa_qwen3":
+            eng = Qwen3AsrEngine(spec, device=dev)
+        else:
+            eng = AsrEngine(spec, device=dev)
         ms = (time.perf_counter() - t0) * 1000
         old, self._asr = self._asr, eng
         self._asr_key = key
@@ -320,6 +351,14 @@ class VoiceService(QObject):
 
         self._set_state("listening")
         ptt = bool(self.cfg.get("voice_ptt"))
+        streaming = bool(getattr(asr, "supports_streaming", False))
+        if streaming:
+            for item in sources_rt:
+                item["stream"] = None
+                item["fed"] = 0
+                item["partial"] = ""
+                item["partial_at"] = 0.0
+                item["t0"] = 0.0
         tick = 0
         self._drop_seen = {}        # 每轮新开的采集器，计数从 0 起
         try:
@@ -348,7 +387,10 @@ class VoiceService(QObject):
                         utt = item["seg"].release()
                         self._holding = False
                         if utt is not None:
-                            self._handle(utt, item["name"], asr)
+                            if streaming:
+                                self._stream_finish(item, utt, asr)
+                            else:
+                                self._handle(utt, item["name"], asr)
                     if use_ptt:
                         self._holding = hold
                         # 没按 F8 就把这段音频直接丢掉：PTT 是「不按就不听」，
@@ -357,10 +399,15 @@ class VoiceService(QObject):
                             continue
                     for f in frames:
                         tick += 1
-                        utt = item["seg"].push(f, hold=hold)
-                        if utt is not None:
-                            self._handle(utt, item["name"], asr)
-                        elif tick % 5 == 0:
+                        if streaming:
+                            was = item["seg"].speaking
+                            utt = item["seg"].push(f, hold=hold)
+                            self._stream_tick(item, f, utt, was, asr)
+                        else:
+                            utt = item["seg"].push(f, hold=hold)
+                            if utt is not None:
+                                self._handle(utt, item["name"], asr)
+                        if utt is None and tick % 5 == 0:
                             rms = float(np.sqrt(np.mean(np.square(f, dtype=np.float64)) + 1e-12))
                             db = 20 * np.log10(rms + 1e-9)
                             self.level.emit(min(1.0, max(0.0, (db + 60) / 45)))
@@ -374,16 +421,111 @@ class VoiceService(QObject):
                     item["cap"].stop()
                 except Exception:
                     pass
+            if streaming:
+                self.partial.emit("", "")
             if self._stop.is_set():
                 self._set_state("idle")
 
-    def _handle(self, utt: np.ndarray, source: str, asr: AsrEngine) -> None:
+    # ---------------- 流式识别 ----------------
+    def _stream_lang(self, source: str) -> str:
+        """这一路流式识别锁定的源语；自动语向返回空串（交给模型自动判）。"""
+        src_cfg, tgt_cfg = self._direction()
+        if not src_cfg or not tgt_cfg:
+            return ""
+        return tgt_cfg if source == "loop" else src_cfg
+
+    def _emit_partial(self, text: str, source: str) -> None:
+        # 回环开着「只翻锁定对话人」时，预览阶段还没声纹认人，先别把别人的话上屏
+        if source == "loop" and self.cfg.get("voice_only_focus") and self._focus() >= 0:
+            return
+        self.partial.emit(text, "我" if source == "mic" else "对方")
+
+    @staticmethod
+    def _stream_reset(item: dict) -> None:
+        item["stream"] = None
+        item["fed"] = 0
+        item["partial"] = ""
+        item["partial_at"] = 0.0
+        item["t0"] = 0.0
+
+    def _stream_tick(self, item: dict, frame: np.ndarray,
+                     utt: np.ndarray | None, was_speaking: bool, asr) -> None:
+        """把这一帧同步喂给在线识别器，并按状态发 partial 预览或收句定稿。"""
+        seg = item["seg"]
+        name = item["name"]
+        stream = item.get("stream")
+
+        if utt is not None:
+            # 收句（静音 / 到最长时长 / 松手）：补齐没喂过的尾巴，冲输入取终稿
+            self._stream_finish(item, utt, asr)
+            return
+        if stream is not None and not seg.speaking:
+            # 句没成（min_speech 不够被 Segmenter 丢掉）：清掉残态
+            self._stream_reset(item)
+            return
+        if stream is None and seg.speaking:
+            # 起句：新建流；把预卷和已进断句缓冲的帧一次补喂进去
+            stream = asr.create_stream(self._stream_lang(name))
+            item["stream"] = stream
+            item["t0"] = time.perf_counter()
+            buf = seg.peek()
+            if buf is not None and len(buf):
+                asr.feed(stream, buf)
+                item["fed"] = len(buf)
+            item["partial"] = ""
+            item["partial_at"] = 0.0
+        elif stream is not None and was_speaking:
+            # 正在说：断句缓冲刚追加了这一帧，同步喂给在线识别器
+            asr.feed(stream, frame)
+            item["fed"] += len(frame)
+
+        # 预览：节流 0.15s，只在文本变化时发
+        if item.get("stream") is not None and seg.speaking:
+            now = time.monotonic()
+            if now - item["partial_at"] >= 0.15:
+                text = asr.result(item["stream"])
+                item["partial_at"] = now
+                if text and text != item["partial"]:
+                    item["partial"] = text
+                    self._emit_partial(text, name)
+
+    def _stream_finish(self, item: dict, utt: np.ndarray, asr) -> None:
+        stream = item.get("stream")
+        text = ""
+        if stream is not None:
+            tail = utt[int(item.get("fed", 0) or 0):]
+            if len(tail):
+                asr.feed(stream, tail)
+            text = asr.finish(stream)
+        t0 = float(item.get("t0") or time.perf_counter())
+        self._stream_reset(item)
+        self._handle_text(text, utt, item["name"], asr, t0)
+
+    def _handle_text(self, text: str, utt: np.ndarray, source: str, asr,
+                     t0: float) -> None:
+        """流式定稿：识别已完成，直接走门控 → 翻译 → 上屏。"""
+        text = (text or "").strip()
+        if not text:
+            return
         seconds = len(utt) / audio.SAMPLE_RATE
         if seconds < 0.25:
             return
+        speaker, ok = self._gate(utt, source, seconds)
+        if not ok:
+            return
+        self._set_state("working")
+        try:
+            self._deliver(text, "", utt, source, speaker, 0.0, t0, streamed=True)
+        except Exception as exc:
+            self.error.emit(f"语音处理失败：{type(exc).__name__}: {exc}")
+        finally:
+            if not self._stop.is_set():
+                self._set_state("listening")
 
-        # 回环：先挡音效、再认人，最后才花时间做识别。
-        # 顺序很要紧：被锁掉的说话人不该占 ASR 的时间。
+    # ---------------- 整句识别 ----------------
+    def _gate(self, utt: np.ndarray, source: str, seconds: float) -> tuple[str, bool]:
+        """回环：先挡音效、再认人，最后才花时间做识别。
+        顺序很要紧：被锁掉的说话人不该占 ASR 的时间。"""
         speaker = "我" if source == "mic" else "对方"
         if source == "loop":
             if not audio.speech_like(utt):
@@ -392,17 +534,22 @@ class VoiceService(QObject):
                 if now - self._last_skip > 6.0:
                     self._last_skip = now
                     self.notice.emit("回环里这段不像人声（音效或音乐），已跳过")
-                return
+                return speaker, False
             idx, speaker = self._identify(utt)
             focus = self._focus()
             if self.cfg.get("voice_only_focus") and focus >= 0 and idx != focus:
                 self.heard.emit(speaker, f"{seconds:.1f}s 语音，不是对话人，未翻译")
-                return
+                return speaker, False
+        return speaker, True
 
-        src_cfg, tgt_cfg = self._direction()
-        if source == "loop" and src_cfg and tgt_cfg:
-            src_cfg, tgt_cfg = tgt_cfg, src_cfg   # 队友说的是反方向
-
+    def _handle(self, utt: np.ndarray, source: str, asr: AsrEngine) -> None:
+        seconds = len(utt) / audio.SAMPLE_RATE
+        if seconds < 0.25:
+            return
+        speaker, ok = self._gate(utt, source, seconds)
+        if not ok:
+            return
+        src_cfg, _ = self._direction()
         self._set_state("working")
         try:
             t0 = time.perf_counter()
@@ -410,38 +557,42 @@ class VoiceService(QObject):
             text = res.get("text", "").strip()
             if not text:
                 return
-            src = src_cfg or res.get("lang") or detect(text) or "zh"
-            if tgt_cfg:
-                tgt = tgt_cfg
-            elif src.startswith("zh"):
-                tgt = "en"
-            elif src.startswith("en"):
-                tgt = "zh"
-            else:
-                tgt = "zh"
-
-            t1 = time.perf_counter()
-            out, engine = self._translate(text, src, tgt)
-            mt_ms = (time.perf_counter() - t1) * 1000
-
-            if not out:
-                self.error.emit(
-                    f"没有可用的 {src}→{tgt} 翻译模型：到「模型」页下载对应模型，"
-                    "或改用支持多语的 NLLB / Hy-MT3。")
-                out = text
-
-            info = (f"识别 {res.get('ms', 0):.0f}ms · 翻译 {mt_ms:.0f}ms · {engine}"
-                    f" · {seconds:.1f}s 音频 / 共 {time.perf_counter() - t0:.1f}s")
-            self.result.emit(text, out, info, speaker)
-
-            # 只把我自己说的话打出去。队友的话打进聊天框等于替对面发言。
-            if source == "mic" and self.cfg.get("voice_type_out") and out and out != text:
-                self._type_out(out)
+            self._deliver(text, res.get("lang") or "", utt, source, speaker,
+                          float(res.get("ms", 0) or 0), t0)
         except Exception as exc:
             self.error.emit(f"语音处理失败：{type(exc).__name__}: {exc}")
         finally:
             if not self._stop.is_set():
                 self._set_state("listening")
+
+    def _deliver(self, text: str, lang: str, utt: np.ndarray, source: str,
+                 speaker: str, asr_ms: float, t0: float,
+                 streamed: bool = False) -> None:
+        seconds = len(utt) / audio.SAMPLE_RATE
+        src_cfg, tgt_cfg = self._direction()
+        if source == "loop" and src_cfg and tgt_cfg:
+            src_cfg, tgt_cfg = tgt_cfg, src_cfg   # 队友说的是反方向
+        src = src_cfg or lang or detect(text) or "zh"
+        tgt = tgt_cfg or auto_target(src)
+
+        t1 = time.perf_counter()
+        out, engine = self._translate(text, src, tgt)
+        mt_ms = (time.perf_counter() - t1) * 1000
+
+        if not out:
+            self.error.emit(
+                f"没有可用的 {pair_label(src, tgt)} 翻译模型：到「模型」页下载"
+                " Hy-MT3（102 语种，推荐）或 NLLB（200 语向），或对应语向的 OPUS-MT。")
+            out = text
+
+        asr_part = "识别 流式" if streamed else f"识别 {asr_ms:.0f}ms"
+        info = (f"{asr_part} · 翻译 {mt_ms:.0f}ms · {engine}"
+                f" · {seconds:.1f}s 音频 / 共 {time.perf_counter() - t0:.1f}s")
+        self.result.emit(text, out, info, speaker)
+
+        # 只把我自己说的话打出去。队友的话打进聊天框等于替对面发言。
+        if source == "mic" and self.cfg.get("voice_type_out") and out and out != text:
+            self._type_out(out)
 
     # ---------------- 翻译 ----------------
     def _translate(self, text: str, src: str, tgt: str) -> tuple[str, str]:

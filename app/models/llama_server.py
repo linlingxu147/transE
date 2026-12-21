@@ -234,8 +234,14 @@ def _snapshot() -> dict[int, int]:
     out: dict[int, int] = {}
     try:
         k = ctypes.windll.kernel32
+        # 句柄是 64 位：不声明 restype/argtypes 会被按 c_int 截断
+        k.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+        k.CreateToolhelp32Snapshot.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+        k.Process32FirstW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        k.Process32NextW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        k.CloseHandle.argtypes = [ctypes.c_void_p]
         snap = k.CreateToolhelp32Snapshot(2, 0)      # TH32CS_SNAPPROCESS
-        if snap in (0, -1):
+        if not snap or snap == (1 << 64) - 1:
             return out
         e = _PE32()
         e.dwSize = ctypes.sizeof(_PE32)
@@ -562,7 +568,8 @@ class LlamaServerTranslator:
         if len(missing) == 1:
             i = missing[0]
             out[i] = _clean(self._post([texts[i]], target))
-            fire(i, out[i])
+            if fire is not None:
+                fire(i, out[i])
         elif missing:
             # server 默认 n_slots=4：并发发单条请求，continuous batching
             # 并行解码，比旧的"整屏逐条串行重译"快数倍
@@ -572,7 +579,8 @@ class LlamaServerTranslator:
                 for fut in as_completed(futs):
                     i = futs[fut]
                     out[i] = _clean(fut.result())
-                    fire(i, out[i])
+                    if fire is not None:
+                        fire(i, out[i])
         return out
 
     def translate(self, texts: list[str], target: str = "zh",
@@ -586,37 +594,54 @@ class LlamaServerTranslator:
         """
         if not texts:
             return []
-        if self._closed:
-            raise RuntimeError("引擎已关闭")
         t0 = time.perf_counter()
         cb_lock = threading.Lock()
+        fired: set[int] = set()
 
         def fire(i: int, val: str) -> None:
             if on_line is None or not val:
                 return
             with cb_lock:
+                # 重试/补译可能重复交付同一行：本轮每个下标最多回调一次，
+                # 否则上层会重复上屏或重复写缓存。
+                if i in fired:
+                    return
+                fired.add(i)
                 try:
                     on_line(i, val)
                 except Exception:
                     pass
 
-        with self._lock:
-            out: list[str | None] = []
-            for attempt in (0, 1):
+        out: list[str | None] | None = None
+        for attempt in (0, 1):
+            # 只在检查/重启/计数时持 _lock；HTTP 请求在锁外发。server 本身
+            # 支持并发 slot，悬停 / Lens / 文本页不该被一条整屏请求串行卡住。
+            with self._lock:
+                if self._closed:
+                    raise RuntimeError("引擎已关闭")
                 if not self._alive() and not self._reboot():
                     raise RuntimeError("llama-server 进程已退出，重启失败")
-                try:
-                    out = self._run_batch(texts, target, fire=fire)
-                    self._fails = 0
-                    break
-                except Exception:
-                    self._fails += 1
-                    if attempt == 1:
-                        raise
-                    if not self._alive() and not self._reboot():
-                        raise
+            try:
+                out = self._run_batch(texts, target, fire=fire)
+                with self._lock:
+                    if not self._closed:
+                        self._fails = 0
+                break
+            except Exception as exc:
+                with self._lock:
+                    if self._closed:
+                        closed = True
+                    else:
+                        closed = False
+                        self._fails += 1
+                if closed:
+                    raise RuntimeError("引擎已关闭") from exc
+                if attempt == 1:
+                    raise
+                # 进程还活着只是这次请求失败 → 循环直接重试一次；
+                # 进程死了 → 循环顶部 _alive() 为 False 触发 _reboot()
         self.last_ms = (time.perf_counter() - t0) * 1000
-        return [v or "" for v in out]
+        return [v or "" for v in (out or [])]
 
     def warmup(self) -> None:
         try:

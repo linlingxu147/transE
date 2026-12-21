@@ -11,13 +11,14 @@
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPalette
 from PySide6.QtWidgets import (
-    QButtonGroup, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton,
-    QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
+    QButtonGroup, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel,
+    QPushButton, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 # ---------------------------------------------------------------- 令牌
@@ -92,14 +93,38 @@ _CHECK_SVG = (
 
 
 def _assets() -> dict[str, str]:
-    d = Path(__file__).resolve().parent.parent / "data" / "_ui"
-    d.mkdir(parents=True, exist_ok=True)
-    out = {}
+    """SVG 资源落盘位置：优先项目 data/_ui，只读安装目录退到用户目录。
+
+    apply() 在启动阶段调用；程序装在只读目录（Program Files、只读介质）时
+    直接 mkdir/write 会抛未捕获异常导致启动即崩。资源只是 QSS 里的两个小
+    图标，写不出去就返回空串让样式降级，绝不能挡住启动。
+    """
+    candidates = (
+        Path(__file__).resolve().parent.parent / "data" / "_ui",
+        Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "transE" / "_ui",
+    )
+    d = None
+    for cand in candidates:
+        try:
+            cand.mkdir(parents=True, exist_ok=True)
+            probe = cand / ".write-test"
+            probe.write_text("", "utf-8")
+            probe.unlink()
+            d = cand
+            break
+        except OSError:
+            continue
+    out = {"chevron": "", "check": ""}
+    if d is None:
+        return out
     for name, svg in (("chevron", _CHEVRON_SVG), ("check", _CHECK_SVG)):
-        p = d / f"{name}.svg"
-        if not p.exists() or p.read_text("utf-8") != svg:
-            p.write_text(svg, "utf-8")
-        out[name] = p.as_posix()
+        try:
+            p = d / f"{name}.svg"
+            if not p.exists() or p.read_text("utf-8") != svg:
+                p.write_text(svg, "utf-8")
+            out[name] = p.as_posix()
+        except OSError:
+            continue
     return out
 
 
@@ -206,7 +231,7 @@ QComboBox:disabled, QLineEdit:disabled {{
 }}
 QComboBox::drop-down {{ border: none; width: 24px; }}
 QComboBox::down-arrow {{
-    image: url({a['chevron']});
+    image: url("{a['chevron']}");
     width: 10px; height: 6px;
     margin-right: 8px;
 }}
@@ -356,7 +381,7 @@ QCheckBox::indicator:focus {{ border-color: {FOCUS}; }}
 QCheckBox::indicator:checked {{
     background-color: {INK};
     border: 1px solid {INK};
-    background-image: url({a['check']});
+    background-image: url("{a['check']}");
     background-position: center;
     background-repeat: no-repeat;
 }}
@@ -440,6 +465,28 @@ def apply(app) -> None:
 
 
 # ---------------------------------------------------------------- 基础件
+class ComboBox(QComboBox):
+    """不吃滚轮的选择框：滚轮留给页面，选项只能点击或键盘改。
+
+    Qt 6（Fusion）下 QComboBox 只要光标停在框上就响应滚轮，不看焦点；
+    「实时翻译」页的引擎框每滚一格都会触发 currentIndexChanged → 重载模型，
+    在滚动设置页时误触会明显卡顿。这里把收起的下拉框的滚轮事件 ignore 掉，
+    事件会沿父链冒泡给外层 QScrollArea，页面照常滚动；下拉浮层展开时不拦，
+    列表正常滚。焦点策略改成 StrongFocus，顺带避免滚轮把焦点吸到框上。
+    全项目的下拉框都用它，不要直接用 QComboBox。
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFocusPolicy(Qt.StrongFocus)
+
+    def wheelEvent(self, ev):  # noqa: N802
+        if self.view().window().isVisible():
+            super().wheelEvent(ev)
+            return
+        ev.ignore()
+
+
 def hairline(soft: bool = False) -> QFrame:
     f = QFrame()
     f.setFixedHeight(1)
@@ -605,53 +652,6 @@ class Notice(QWidget):
 
     def set_title(self, text: str) -> None:
         self.title.setText(text)
-
-
-class EmptyState(QWidget):
-    """空态：一个校样角标 + 一句状态 + 一句动作。
-
-    没有插画，没有大色块。空的地方就承认它空，只留一个下一步。
-    """
-
-    def __init__(self, title: str, text: str = "", parent=None,
-                 action: QPushButton | None = None):
-        super().__init__(parent)
-        self.setObjectName("emptystate")
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(20, 18, 20, 18)
-        lay.setSpacing(6)
-        lay.setAlignment(Qt.AlignCenter)
-        lay.addWidget(_ProofMark(), 0, Qt.AlignHCenter)
-        lay.addSpacing(2)
-        t = label(title, "rowtitle")
-        t.setAlignment(Qt.AlignCenter)
-        lay.addWidget(t)
-        if text:
-            d = label(text, "meta")
-            d.setWordWrap(True)
-            d.setAlignment(Qt.AlignCenter)
-            lay.addWidget(d)
-        if action is not None:
-            action.setObjectName("ghost")
-            lay.addSpacing(2)
-            lay.addWidget(action, 0, Qt.AlignHCenter)
-
-
-class _ProofMark(QWidget):
-    """24px 校样角标：四个 1px 墨色折角，示意「这里是一块待填的版」。"""
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setFixedSize(24, 24)
-
-    def paintEvent(self, _e) -> None:  # noqa: N802
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing, True)
-        p.setPen(QColor(LINE_CONTROL))
-        for x, y, dx, dy in ((1, 1, 1, 1), (22, 1, -1, 1),
-                             (1, 22, 1, -1), (22, 22, -1, -1)):
-            p.drawLine(x, y, x + 6 * dx, y)
-            p.drawLine(x, y, x, y + 6 * dy)
 
 
 class StatusPill(QLabel):

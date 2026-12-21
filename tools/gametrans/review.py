@@ -70,8 +70,9 @@ def risk(row: dict, variant_srcs: set[str]) -> tuple[int, list[str]]:
 
 def build(work: Path, out: Path, top: int = 300, sample: int = 60,
           ref_path: Path | None = None) -> Path:
-    rows = [json.loads(l) for l in
-            (work / "translations.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+    rows = [json.loads(line) for line in
+            (work / "translations.jsonl").read_text(encoding="utf-8").splitlines()
+            if line.strip()]
     ref: dict[str, str] = {}
     if ref_path and ref_path.is_file():
         ref = json.loads(ref_path.read_text(encoding="utf-8"))

@@ -25,6 +25,9 @@ faster-whisper==1.2.1
 ctranslate2==4.9.2
 av==16.1.0
 sounddevice==0.5.6
+# 流式语音识别：sherpa-onnx 的在线识别器跑 Nemotron 3.5 ASR streaming 0.6B
+# （int8 ONNX，约 680MB，CPU 实时；不需要 PyTorch）。整句 Whisper 仍走上面一条。
+sherpa-onnx==2.0.4
 # 系统声音回环（听队友说话）。sounddevice 的 WASAPI 不支持 loopback，
 # 回环这一路单独走 soundcard；纯 Python + cffi，没有额外二进制依赖。
 soundcard==0.4.6

@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
     QFrame, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget,
 )
 
+from .translate import translate_with_stats
 from .uia_text import (
     TextSnapshot, UiaTextReader, looks_meaningful, physical_cursor, point_pid,
     to_logical,
@@ -507,16 +508,16 @@ class Hover(QObject):
             while getattr(mgr, "busy", False) and time.time() < deadline:
                 time.sleep(0.1)
             try:
-                out = svc.translate([text], target)
+                out, info = translate_with_stats(svc, [text], target)
                 body = (out[0] if out else "").strip() or text
-                engine = (getattr(svc, "last_engine", "") or "-").replace(
+                engine = str(info.get("engine", "") or "-").replace(
                     "local:", "").replace("glossary+", "词表+")
                 if engine == "cache":
                     engine = "缓存"
                 if engine.startswith("skip:"):
                     engine = "已是目标语言"
                 meta = (f"读取 {ms:.0f} ms · {engine} · "
-                        f"{getattr(svc, 'last_ms', 0):.0f} ms")
+                        f"{float(info.get('ms', 0.0) or 0.0):.0f} ms")
                 self.translation_ready.emit(req, body, meta, False)
             except Exception as exc:
                 self.translation_ready.emit(

@@ -66,6 +66,33 @@ class QwenChat:
                 raise RuntimeError("Qwen server 已关闭")
             if self.alive:
                 return
+            try:
+                self._boot()
+            except Exception:
+                # 启动失败/超时：不清理会留下仍在加载的进程和打开的日志句柄
+                self._shutdown()
+                raise
+
+    def _shutdown(self):
+        proc, self._proc = self._proc, None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=5)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
+        log, self._log = self._log, None
+        if log is not None:
+            try:
+                log.close()
+            except Exception:
+                pass
+
+    def _boot(self):
             d = _qwen_dir()
             model = d / "qwen2.5-1.5b-instruct-q4_k_m.gguf"
             if not model.is_file():
@@ -121,22 +148,7 @@ class QwenChat:
     def close(self):
         with self._lock:
             self._closed = True
-            if self._proc is not None:
-                try:
-                    self._proc.terminate()
-                    self._proc.wait(timeout=5)
-                except Exception:
-                    try:
-                        self._proc.kill()
-                    except Exception:
-                        pass
-                self._proc = None
-            if self._log:
-                try:
-                    self._log.close()
-                except Exception:
-                    pass
-                self._log = None
+            self._shutdown()
 
 
 def pull_window_text(hwnd: int, limit: int = 1500) -> str:

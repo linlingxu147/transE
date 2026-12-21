@@ -9,7 +9,11 @@ import re
 from dataclasses import dataclass, field
 
 # 按“必须原样出现”的世界观收集。顺序无关，最终只比较多重集合。
+# 重要：所有分组必须是非捕获组 (?:...)。_MASTER.findall 直接取 group(0)，
+# 一旦混入捕获组，findall 只回传该分组内容，多重集合比对就会出错。
+# 新增格式只追加、不改动既有规则，保证老工程的判定完全不变。
 TOKEN_PATTERNS = [
+    # ---- 既有规则（保持原样，确保历史工程判定稳定）----
     r"\{[^{}\n]{0,48}\}",                    # {0} {playerName} {Var[1]}
     r"%(?:\d+\$)?[-+ 0#]*\d*(?:\.\d+)?[sdiflxXeg@]",  # printf（全非捕获组，否则 findall 只回传分组）
     r"</?[A-Za-z][A-Za-z0-9:_-]{0,24}(?:[=\s][^<>\n]{0,40})?/?>",  # <color=#fff> <b> </i>
@@ -22,6 +26,18 @@ TOKEN_PATTERNS = [
     r"#[A-Za-z_][A-Za-z0-9_]{0,24}#",         # #var#
     r"__[A-Z0-9_]{2,24}__",                   # __TOKEN__
     r"<[A-Z0-9_]{2,24}>",                     # <TOKEN>
+    # ---- 扩展规则（覆盖更多引擎的字符串插值语法）----
+    # Java/C# MessageFormat 的位置参数 {0} 已被首条覆盖；下面补的是
+    # gettext/Python 命名插值、mustache、ERB、Ruby 插值与 Unicode 转义。
+    r"%\([A-Za-z_][A-Za-z0-9_]{0,32}\)(?:[-+ 0#]*\d*(?:\.\d+)?[sdiflxXeg@])?",  # %(name)s —— gettext/PO 常见
+    r"\{\{[^{}\n]{1,48}\}\}",                 # {{name}} —— mustache/handlebars/Vue
+    r"<%[=\-]?[^<>\n]{0,48}%>",               # <%= name %> —— ERB 模板
+    r"#\{[^{}\n]{1,48}\}",                    # #{name} —— Ruby 插值
+    r"\\u\{[0-9A-Fa-f]{1,8}\}",               # \u{1F600} —— Ruby/JS 码点转义
+    r"\\u[0-9A-Fa-f]{4}",                     # \u4F60 —— JS/JSON 转义
+    r"\\U[0-9A-Fa-f]{8}",                     # \U0001F600 —— Python 宽转义
+    r"\\x[0-9A-Fa-f]{2}",                     # \x41 —— 十六进制转义
+    r"%[1-9]\d*\$",                           # %1$ %2$ —— position printf 前导（与 \d+\$ 互补）
 ]
 
 _MASTER = re.compile("|".join(f"(?:{p})" for p in TOKEN_PATTERNS))
@@ -69,7 +85,9 @@ def _looks_untranslated(src: str, dst: str, target: str) -> bool:
     lang = (target or "zh").lower().split("-")[0]
     if lang in LATIN_TARGETS:
         # 拉丁语系无法靠字符集区分，改为比较归一化后的文本
-        norm = lambda s: re.sub(r"[\W_]+", "", s.lower())
+        def norm(s: str) -> str:
+            return re.sub(r"[\W_]+", "", s.lower())
+
         return bool(ASCII_LETTER.search(src)) and len(src) > 3 and norm(dst) == norm(src)
     script = TARGET_SCRIPT.get(lang)
     if script is None:                    # 未知语向维持旧规则，保证兼容

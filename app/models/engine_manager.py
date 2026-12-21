@@ -22,9 +22,12 @@ class EngineManager(QObject):
         super().__init__()
         self._engine = None
         self._spec: ModelSpec | None = None
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._worker: threading.Thread | None = None
         self._gen = 0                # 代号，丢弃过期的加载结果
+        self._loading_id: str | None = None
+        self._load_provider = None   # 按需加载：返回当前选择的模型 id
+        self._ensure_lock = threading.Lock()
 
     @property
     def engine(self):
@@ -35,15 +38,53 @@ class EngineManager(QObject):
         return self._spec
 
     @property
+    def loading_id(self) -> str | None:
+        with self._lock:
+            return self._loading_id
+
+    @property
     def busy(self) -> bool:
-        return self._worker is not None and self._worker.is_alive()
+        with self._lock:
+            if self._loading_id is not None:
+                return True
+            worker = self._worker
+        return worker is not None and worker.is_alive()
+
+    def set_load_provider(self, provider) -> None:
+        """注册「当前选择的模型 id」提供者；按需入口用 ensure_started() 触发加载。"""
+        self._load_provider = provider
+
+    def ensure_started(self) -> bool:
+        """如果当前选择的引擎已经加载/正在加载，或可以开始加载，返回 True。
+
+        不加载内置词表（返回 False，由调用方走词表/云端兜底）。多个页面或
+        桥接请求同时到达时，只启动一次加载。
+        """
+        with self._ensure_lock:
+            with self._lock:
+                if self._engine is not None and self._spec is not None:
+                    return True
+                if self._loading_id is not None:
+                    return True
+            provider = self._load_provider
+            mid = provider() if provider is not None else ""
+            if not mid:
+                return False
+            spec = by_id(mid)
+            if (spec is None or spec.builtin or spec.kind != "nmt"
+                    or not spec.installed):
+                return False
+            self.load_async(mid)
+            return True
 
     def load_async(self, model_id: str) -> None:
         # 任何一次新的选择都让在途加载作废：包括切到内置词表、未知模型、
         # 未安装模型这些提前返回的分支。否则旧 worker 落盘时会把用户后来
         # 选的引擎悄悄覆盖掉。
-        self._gen += 1
-        gen = self._gen
+        with self._lock:
+            self._gen += 1
+            gen = self._gen
+            self._loading_id = None
         spec = by_id(model_id)
         if spec is None:
             self.failed.emit(f"未知模型：{model_id}")
@@ -56,14 +97,17 @@ class EngineManager(QObject):
             with self._lock:
                 self._engine = None
                 self._spec = spec
+                self._loading_id = None
             self.loaded.emit("dict", 0.0)
             return
         if not spec.installed:
             self.failed.emit(f"{spec.name} 尚未下载")
             return
-        if self._spec is not None and self._spec.id == spec.id and self._engine is not None:
-            self.loaded.emit(self._engine.name, 0.0)
-            return
+        with self._lock:
+            if self._spec is not None and self._spec.id == spec.id and self._engine is not None:
+                self.loaded.emit(self._engine.name, 0.0)
+                return
+            self._loading_id = spec.id
 
         self.loading.emit(spec.name)
 
@@ -94,6 +138,13 @@ class EngineManager(QObject):
                 ms = (time.perf_counter() - t0) * 1000
             except Exception as exc:
                 if gen == self._gen:
+                    with self._lock:
+                        # llama 目标会在加载前先掐掉旧引擎；新加载失败时
+                        # 引擎已为 None，旧 spec 不能再冒充"当前引擎"。
+                        if self._engine is None:
+                            self._spec = None
+                        if self._loading_id == spec.id:
+                            self._loading_id = None
                     self.failed.emit(f"{spec.name} 加载失败：{type(exc).__name__}: {exc}")
                 return
             if gen != self._gen:
@@ -106,19 +157,32 @@ class EngineManager(QObject):
                         pass
                 return
             with self._lock:
+                # 目标是 ONNX 时旧引擎（可能是 llama-server 子进程）还在：
+                # 捕获后在锁外显式 close，别只依赖 __del__ / service.primary 释放。
+                old2 = self._engine
                 self._engine = eng
                 self._spec = spec
+                if self._loading_id == spec.id:
+                    self._loading_id = None
+            if old2 is not None and old2 is not eng and hasattr(old2, "close"):
+                try:
+                    old2.close()
+                except Exception:
+                    pass
             self.loaded.emit(eng.name, ms)
 
-        self._worker = threading.Thread(target=work, daemon=True)
-        self._worker.start()
+        worker = threading.Thread(target=work, daemon=True)
+        with self._lock:
+            self._worker = worker
+        worker.start()
 
     def unload(self) -> None:
-        self._gen += 1
         with self._lock:
+            self._gen += 1
             old = self._engine
             self._engine = None
             self._spec = None
+            self._loading_id = None
         if old is not None and hasattr(old, "close"):
             try:
                 old.close()      # llama-server 是子进程，不关会变成孤儿

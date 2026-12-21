@@ -11,13 +11,13 @@ import threading
 
 from PySide6.QtCore import QEasingCurve, QObject, QPropertyAnimation, Qt, Signal
 from PySide6.QtWidgets import (
-    QFrame, QHBoxLayout, QLabel, QMessageBox, QProgressBar, QPushButton,
-    QScrollArea, QVBoxLayout, QWidget,
+    QFrame, QGridLayout, QHBoxLayout, QLabel, QMessageBox, QProgressBar,
+    QPushButton, QScrollArea, QVBoxLayout, QWidget,
 )
 
 from .models import (
-    CATALOG, Cancelled, ModelSpec, Progress, by_id, catalog_by_kind, disk_usage,
-    download_model, remove_model,
+    CATALOG, NMT_SPECS, Cancelled, ModelSpec, Progress, by_id, catalog_by_kind,
+    disk_usage, download_model, remove_model,
 )
 from .ui_kit import (
     ACCENT_HI, FONT_MONO, INK, INK_DIM, INK_FAINT,
@@ -30,6 +30,43 @@ class _Bridge(QObject):
     progress = Signal(object)
     finished = Signal(str)
     failed = Signal(str, str)
+    deleted = Signal(str, bool, str)      # mid, ok, error
+    disk_ready = Signal(str, str)         # text, tooltip
+
+
+class _FsBridge(QObject):
+    """删除模型与磁盘统计的后台线程 → UI 线程回传。"""
+    deleted = Signal(str, bool, str)
+    disk_ready = Signal(str, str)
+
+
+def _spec_table(rows: list[tuple[str, str, str]], parent: QWidget) -> QWidget:
+    """游戏式「最低 / 推荐配置」小表，挂在需要标注的模型行下方。
+
+    三列：项目 / 最低 / 推荐。表头用 statkey、数据用 note 与 mono，数值对齐
+    左缘，不铺色块——和卡片里其它数值一样靠字色区分，不加第二层框。
+    """
+    box = QWidget(parent)
+    grid = QGridLayout(box)
+    grid.setContentsMargins(15, 2, 12, 11)
+    grid.setHorizontalSpacing(10)
+    grid.setVerticalSpacing(5)
+    grid.setColumnStretch(1, 1)
+    grid.setColumnStretch(2, 1)
+
+    for col, name in enumerate(("项目", "最低配置", "推荐配置")):
+        grid.addWidget(label(name, "statkey"), 0, col, 1, 1, Qt.AlignTop)
+    grid.addWidget(hairline(soft=True), 1, 0, 1, 3)
+
+    for r, (item, low, rec) in enumerate(rows, 2):
+        grid.addWidget(label(item, "note"), r, 0, 1, 1, Qt.AlignTop)
+        lb = label(low, "mono")
+        lb.setWordWrap(True)
+        grid.addWidget(lb, r, 1, 1, 1, Qt.AlignTop)
+        rb = label(rec, "mono")
+        rb.setWordWrap(True)
+        grid.addWidget(rb, r, 2, 1, 1, Qt.AlignTop)
+    return box
 
 
 class _RailItem(QWidget):
@@ -185,6 +222,12 @@ class ModelRow(QWidget):
         row.addLayout(acts, 0)
 
         root.addWidget(body)
+        # 只有需要标注的大型模型（Hy-MT3 两条）才挂配置表；CPU 模型没有
+        # 显卡/显存要求，表格对它们没有意义，不占版面。
+        spec_rows = NMT_SPECS.get(spec.id)
+        if spec_rows:
+            root.addWidget(hairline(soft=True))
+            root.addWidget(_spec_table(spec_rows, self))
         if not last:
             root.addWidget(hairline(soft=True))
 
@@ -201,13 +244,22 @@ class ModelRow(QWidget):
         self.refresh()
 
     # ---------------- 状态 ----------------
-    def refresh(self, active_id: str | None = None) -> None:
+    def refresh(self, active_id: str | None = None,
+                selected_id: str | None = None) -> None:
         spec = self.spec
         installed = spec.installed
         self._active = (active_id == spec.id)
+        if selected_id is not None:
+            self._selected_id = selected_id
+        selected = bool(getattr(self, "_selected_id", "") == spec.id)
 
         if self._active:
             self.badge.setText("使用中")
+            self.badge.setStyleSheet(
+                f"QLabel {{ color:{INK}; font-size:11px; border:1px solid #3A424F;"
+                f" border-radius:9px; padding:1px 8px; background:#171C24; }}")
+        elif selected and installed and not spec.builtin:
+            self.badge.setText("已选择")
             self.badge.setStyleSheet(
                 f"QLabel {{ color:{INK}; font-size:11px; border:1px solid #3A424F;"
                 f" border-radius:9px; padding:1px 8px; background:#171C24; }}")
@@ -231,7 +283,8 @@ class ModelRow(QWidget):
         self.dl_btn.setVisible(not installed and not spec.builtin)
         self.del_btn.setVisible(installed and not spec.builtin)
         # 只有翻译模型能当引擎；OCR 模型挂在识别链路上，不在这颗按钮的语义里
-        self.use_btn.setVisible(is_nmt and installed and not is_dict and not self._active)
+        self.use_btn.setVisible(
+            is_nmt and installed and not is_dict and not self._active and not selected)
         self.use_btn.setText("设为当前引擎")
 
     # ---------------- 下载 ----------------
@@ -305,15 +358,20 @@ class ModelRow(QWidget):
 class ModelsPage(QWidget):
     engine_requested = Signal(str)
 
-    def __init__(self, engine_manager, parent=None):
+    def __init__(self, engine_manager, parent=None, selected_id=None):
         super().__init__(parent)
         self.mgr = engine_manager
+        self._selected_id = selected_id if callable(selected_id) else (lambda: "")
         self.rows: dict[str, ModelRow] = {}
         self.section_counts: dict[str, QLabel] = {}
         self.sections: dict[str, QWidget] = {}
         self.rail_items: dict[str, _RailItem] = {}
         self._active_kind: str | None = None
         self._rail_guard = False
+        self._disk_busy = False
+        self._fs = _FsBridge(self)
+        self._fs.deleted.connect(self._on_deleted)
+        self._fs.disk_ready.connect(self._on_disk_ready)
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(22, 16, 22, 12)
@@ -518,7 +576,7 @@ class ModelsPage(QWidget):
         tail = f"  {ms/1000:.1f}s" if ms > 1 else ""
         short = name.replace("local:", "")
         self._say(f"已切换到 {short}{tail}", "ok")
-        self.refresh_all()
+        self.refresh_selection()
 
     def _on_use(self, mid: str) -> None:
         self.engine_requested.emit(mid)
@@ -537,25 +595,64 @@ class ModelsPage(QWidget):
             return
         if self.mgr.spec is not None and self.mgr.spec.id == mid:
             self.mgr.unload()
-        try:
-            remove_model(spec)
-            self._say(f"已删除 {spec.name}")
-        except Exception as exc:
-            self._say(f"删除失败：{exc}", "warn")
+        # 数 GB 的 rmtree 放后台线程：GUI 线程同步删会让整个窗口假死；
+        # 结果经信号回 GUI 线程再提示并刷新。
+        br = self._fs
+
+        def work():
+            try:
+                remove_model(spec)
+                br.deleted.emit(mid, True, "")
+            except Exception as exc:
+                br.deleted.emit(mid, False, f"{type(exc).__name__}: {exc}")
+
+        threading.Thread(target=work, daemon=True, name="models-delete").start()
+
+    def _on_deleted(self, mid: str, ok: bool, msg: str) -> None:
+        spec = by_id(mid)
+        name = spec.name if spec is not None else mid
+        if ok:
+            self._say(f"已删除 {name}")
+        else:
+            self._say(f"删除失败：{msg}", "warn")
         self.refresh_all()
 
-    def refresh_all(self) -> None:
+    def _on_disk_ready(self, text: str, tip: str) -> None:
+        self._disk_busy = False
+        self.disk.setText(text)
+        self.disk.setToolTip(tip)
+
+    def refresh_selection(self) -> None:
+        """只刷新「使用中/已选择」与按钮显隐，不做耗时的磁盘占用扫描。"""
         active = self.mgr.spec.id if self.mgr.spec is not None else None
+        sel = self._selected_id() if callable(self._selected_id) else ""
         for cid, r in self.rows.items():
-            r.refresh(active)
+            r.refresh(active, sel)
+
+    def refresh_all(self) -> None:
+        self.refresh_selection()
         for kind, lbl in self.section_counts.items():
             items = [m for m in CATALOG if m.kind == kind]
             done = sum(1 for m in items if m.installed)
             mb = sum(m.size_mb for m in items if m.installed and not m.builtin)
             tail = f"  ·  {mb:.0f} MB" if mb else ""
             lbl.setText(f"{done}/{len(items)} 已装{tail}")
-        u = disk_usage()
-        self.disk.setText(f"{u['total']/1e6:.0f} MB")
-        self.disk.setToolTip(u["root"])
+        self._refresh_disk()
+
+    def _refresh_disk(self) -> None:
+        """磁盘占用全树 rglob+stat 很慢，后台算；已有任务在跑就不叠加。"""
+        if self._disk_busy:
+            return
+        self._disk_busy = True
+        br = self._fs
+
+        def work():
+            try:
+                u = disk_usage()
+                br.disk_ready.emit(f"{u['total']/1e6:.0f} MB", str(u["root"]))
+            except Exception:
+                br.disk_ready.emit("—", "")
+
+        threading.Thread(target=work, daemon=True, name="models-disk").start()
 
 

@@ -393,7 +393,7 @@ UI Automation 是 Windows 官方无障碍 API，不属于注入，能直接拿�
 | 文档理解（doc） | 版面解析：文字层优先，扫描页 2× 渲染后 OCR，行→段重组；带框线表格按网格重建单元格 | 0（内置） | 随客户端内置，文件翻译页自动启用 |
 | 翻译模型（NMT） | opus-mt 语言对 / NLLB 多语 | 80 MB / 600 MB | 选语言对时推荐 |
 | 语言模型（LLM） | 云端 API 预设 / 本地 Ollama、GGUF | 0 / 数 GB | 用户主动配置 |
-| 语音模型（v2） | sherpa-onnx 流式 ASR | 100–300 MB | v2 阶段 |
+| 语音模型 | Nemotron 3.5 ASR streaming 0.6B（sherpa-onnx，流式 560 ms 分块，CPU int8） | 约 680 MB | 语音页默认；Qwen3-ASR 0.6B（约 987 MB，离线整句高精度）与 Whisper base / small / medium 作备选 |
 
 界面按这四组分卡片，而不是平铺一长串。用户的心理模型是"我要翻什么"，不是"我要哪个 checkpoint"。
 

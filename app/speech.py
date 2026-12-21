@@ -10,7 +10,10 @@ from __future__ import annotations
 import queue
 import sys
 import threading
+import time
 from pathlib import Path
+
+RETRY_BACKOFF = 2.0      # SAPI 瞬时失败后的重试冷却（秒）
 
 VENDOR = Path(__file__).resolve().parent / "vendor"
 
@@ -23,8 +26,14 @@ class Speaker:
         self._voice = None
         self._lock = threading.Lock()
         self._failed = False
+        self._fail_ts = 0.0
 
     # ---- 生命周期 ----
+    def _note_failure(self) -> None:
+        """记录一次失败但不永久禁用：冷却后 say() 会重建/重试。"""
+        self._failed = True
+        self._fail_ts = time.monotonic()
+
     def warm(self) -> None:
         """提前把 COM 和 Voice 建好，别让第一声等 1 秒。"""
         self._ensure()
@@ -52,7 +61,7 @@ class Speaker:
                 pass
         except Exception:
             self._voice = None
-            self._failed = True
+            self._note_failure()
             return
         while True:
             text = self._q.get()
@@ -62,15 +71,22 @@ class Speaker:
                 if self._voice is not None:
                     self._voice.Speak(text, 0)      # 同步：本线程内顺序播
             except Exception:
-                self._failed = True
+                # COM/SAPI 偶发失败（音频设备切换、引擎忙）：只冷却重试，
+                # 一次异常就永久静音会让用户只能重启整个程序。
+                self._note_failure()
             finally:
                 self._q.task_done()
 
     # ---- 对外 ----
     def say(self, text: str) -> None:
         t = (text or "").strip()
-        if not t or self._failed:
+        if not t:
             return
+        if self._failed:
+            if time.monotonic() - self._fail_ts < RETRY_BACKOFF:
+                return
+            self._failed = False        # 冷却结束：允许 _ensure 重建线程/重试
+            self._voice = None
         self._ensure()
         # 只留最新一条：连点喇叭时不要排队念一串旧词
         while not self._q.empty():
@@ -92,6 +108,7 @@ class Speaker:
         except Exception:
             pass
         self._thread = None
+        self._voice = None
 
 
 _default: Speaker | None = None

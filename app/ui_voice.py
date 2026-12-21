@@ -1,4 +1,4 @@
-"""语音页：本地语音识别 + 中英互译 + 可选键盘输出。
+"""语音页：本地语音识别 + 中英日俄互译 + 可选键盘输出。
 
 版式沿用「实时翻译」页的骨架：抬头（标题 + 状态胶囊）、发丝线、
 可滚动设置区、底部状态行。设置项按「听什么 → 识别 → 翻译 → 怎么用」
@@ -20,11 +20,13 @@ from .asr import cuda_devices
 from .audio import list_input_devices, list_output_devices, loopback_available, mic_block_reason
 from .models import asr_specs, by_id, for_pair, installed_spk
 from .subtitle import SubtitleBar
-from .ui_kit import INK, Notice, Section, StatusPill, eyebrow, hairline, label, vspace
-from .voice import VoiceService
+from .ui_kit import (INK, ComboBox, Notice, Section, StatusPill, eyebrow,
+                     hairline, label, vspace)
+from .voice import DIRECTIONS, LANG_NAMES, VoiceService, pair_label
 
-_DIRECTIONS = [("中文 → 英文", "zh2en"), ("英文 → 中文", "en2zh"),
-               ("自动判断", "auto")]
+_DIRECTIONS = [(f"{LANG_NAMES[a]} → {LANG_NAMES[b]}", key)
+               for key, (a, b) in DIRECTIONS.items() if key != "auto"]
+_DIRECTIONS.append(("自动判断（中↔英，其他→中）", "auto"))
 _SENS = [("灵敏（安静环境）", "high"), ("普通", "normal"), ("抗噪（风扇/键盘声）", "low")]
 _SOURCES = [("麦克风（我说的话）", "mic"), ("系统声音（队友说的话）", "loop"),
             ("两者同时", "both")]
@@ -121,16 +123,19 @@ class VoicePage(QWidget):
         c1 = QVBoxLayout()
         c1.setSpacing(6)
         c1.addWidget(label("翻译方向", "rowlabel"))
-        self.dir_combo = QComboBox()
+        self.dir_combo = ComboBox()
         for text, val in _DIRECTIONS:
             self.dir_combo.addItem(text, val)
         idx = self.dir_combo.findData(cfg.get("voice_direction", "zh2en"))
         self.dir_combo.setCurrentIndex(max(0, idx))
+        self.dir_combo.setToolTip(
+            "支持中文 / 英文 / 日语 / 俄语 任意两两互译。箭头是麦克风（我）的方向，"
+            "系统声音（队友）按反方向翻；自动判断：中文→英文，其他→中文。")
         c1.addWidget(self.dir_combo)
         c2 = QVBoxLayout()
         c2.setSpacing(6)
         c2.addWidget(label("断句灵敏度", "rowlabel"))
-        self.sens_combo = QComboBox()
+        self.sens_combo = ComboBox()
         for text, val in _SENS:
             self.sens_combo.addItem(text, val)
         idx = self.sens_combo.findData(cfg.get("voice_sensitivity", "normal"))
@@ -146,17 +151,21 @@ class VoicePage(QWidget):
         c1 = QVBoxLayout()
         c1.setSpacing(6)
         c1.addWidget(label("识别模型", "rowlabel"))
-        self.asr_combo = QComboBox()
+        self.asr_combo = ComboBox()
         for spec in asr_specs():
             mark = "" if spec.installed else "（未下载）"
             self.asr_combo.addItem(f"{spec.name.replace(' · 语音识别', '')}{mark}", spec.id)
-        idx = self.asr_combo.findData(cfg.get("voice_asr_model", "whisper-small"))
+        idx = self.asr_combo.findData(cfg.get("voice_asr_model", "nemotron-3.5-streaming-0.6b"))
         self.asr_combo.setCurrentIndex(max(0, idx))
+        self.asr_combo.setToolTip(
+            "流式模型（Nemotron 3.5）边说边出灰字预览、静音收句后出译文，"
+            "支持中英日俄与自动语种；Qwen3-ASR 是整句高精度识别（中英日俄都准，"
+            "没有灰字预览）；Whisper 是整句识别，说完才出结果。")
         c1.addWidget(self.asr_combo)
         c2 = QVBoxLayout()
         c2.setSpacing(6)
         c2.addWidget(label("运行设备", "rowlabel"))
-        self.dev_combo = QComboBox()
+        self.dev_combo = ComboBox()
         self.dev_combo.addItem("CPU · int8", "cpu")
         if cuda_devices() > 0:
             self.dev_combo.addItem("显卡 · CUDA", "cuda")
@@ -166,6 +175,7 @@ class VoicePage(QWidget):
         r1.addLayout(c1, 2)
         r1.addLayout(c2, 1)
         s2.add_layout(r1)
+        self._sync_asr_device()
         lay.addWidget(s2)
         lay.addWidget(vspace(18))
 
@@ -174,7 +184,7 @@ class VoicePage(QWidget):
         s3 = Section("03", "音源", "INPUT")
         s3.add(label("音源", "rowlabel"))
         s3.gap(6)
-        self.src_combo = QComboBox()
+        self.src_combo = ComboBox()
         for text, val in _SOURCES:
             if val != "mic" and not loopback_available():
                 continue
@@ -193,7 +203,7 @@ class VoicePage(QWidget):
         s3.gap(6)
         rm = QHBoxLayout()
         rm.setSpacing(8)
-        self.mic_combo = QComboBox()
+        self.mic_combo = ComboBox()
         rm.addWidget(self.mic_combo, 1)
         self.mic_refresh = QPushButton("刷新")
         self.mic_refresh.setObjectName("ghost")
@@ -207,7 +217,7 @@ class VoicePage(QWidget):
         s3.gap(6)
         rl = QHBoxLayout()
         rl.setSpacing(8)
-        self.loop_combo = QComboBox()
+        self.loop_combo = ComboBox()
         rl.addWidget(self.loop_combo, 1)
         self.loop_refresh = QPushButton("刷新")
         self.loop_refresh.setObjectName("ghost")
@@ -255,7 +265,7 @@ class VoicePage(QWidget):
         s5.gap(9)
         rt = QHBoxLayout()
         rt.setSpacing(8)
-        self.win_combo = QComboBox()
+        self.win_combo = ComboBox()
         rt.addWidget(self.win_combo, 1)
         self.win_refresh = QPushButton("刷新")
         self.win_refresh.setObjectName("ghost")
@@ -267,13 +277,13 @@ class VoicePage(QWidget):
         s5.gap(8)
         rm2 = QHBoxLayout()
         rm2.setSpacing(10)
-        self.mode_combo = QComboBox()
+        self.mode_combo = ComboBox()
         self.mode_combo.addItem("模拟键入（兼容性好）", "type")
         self.mode_combo.addItem("剪贴板粘贴（快，部分游戏禁用）", "paste")
         idx = self.mode_combo.findData(cfg.get("voice_type_mode", "type"))
         self.mode_combo.setCurrentIndex(max(0, idx))
         rm2.addWidget(self.mode_combo, 1)
-        self.speed_combo = QComboBox()
+        self.speed_combo = ComboBox()
         self.speed_combo.addItem("稳妥", "stable")
         self.speed_combo.addItem("快速", "fast")
         idx = self.speed_combo.findData(cfg.get("voice_type_speed", "stable"))
@@ -440,6 +450,7 @@ class VoicePage(QWidget):
         self.svc.asr_loading.connect(lambda n: self._set_hint(f"正在加载 {n}…", "meta"))
         self.svc.asr_ready.connect(self._on_asr_ready)
         self.svc.result.connect(self._on_result)
+        self.svc.partial.connect(self._on_partial)
         self.svc.heard.connect(self._on_heard)
         self.svc.speakers.connect(self._render_speakers)
         self.svc.notice.connect(lambda t: self._set_hint(t, "meta") if t else None)
@@ -480,7 +491,33 @@ class VoicePage(QWidget):
         if not self.sub_check.isChecked():
             self.subtitle.clear()
         self._sync_source()
+        self._sync_asr_device()
         self._sync_engine_hint()
+
+    def _sync_asr_device(self) -> None:
+        """sherpa 模型固定走 CPU：禁掉「运行设备」，并显示成 CPU，免得用户以为选了显卡没生效。"""
+        spec = by_id(self.asr_combo.currentData() or "")
+        runtime = getattr(spec, "runtime", "")
+        stream = runtime == "sherpa_stream"
+        cpu_only = runtime in ("sherpa_stream", "sherpa_qwen3")
+        if cpu_only:
+            if not hasattr(self, "_dev_before_stream"):
+                self._dev_before_stream = self.dev_combo.currentIndex()
+            cpu = self.dev_combo.findData("cpu")
+            if cpu >= 0 and self.dev_combo.currentIndex() != cpu:
+                self.dev_combo.setCurrentIndex(cpu)
+        elif hasattr(self, "_dev_before_stream"):
+            prev, self._dev_before_stream = self._dev_before_stream, None
+            if 0 <= prev < self.dev_combo.count():
+                self.dev_combo.setCurrentIndex(prev)
+        self.dev_combo.setEnabled(not cpu_only)
+        if stream:
+            tip = "流式模型走 CPU（int8 即可实时），把显卡留给 Hy-MT3 翻译"
+        elif runtime == "sherpa_qwen3":
+            tip = "Qwen3-ASR 走 CPU（离线整句识别，无灰字预览），把显卡留给 Hy-MT3 翻译"
+        else:
+            tip = ""
+        self.dev_combo.setToolTip(tip)
 
     def _sync_engine_hint(self) -> None:
         source = self.src_combo.currentData() or "mic"
@@ -490,8 +527,7 @@ class VoicePage(QWidget):
         if denied:
             self._set_hint(denied, "warn")
             return
-        src, tgt = {"zh2en": ("zh", "en"), "en2zh": ("en", "zh")}.get(
-            self.dir_combo.currentData(), ("", ""))
+        src, tgt = DIRECTIONS.get(self.dir_combo.currentData() or "", ("", ""))
         if not src:
             return
         pairs = [(src, tgt)]
@@ -500,19 +536,22 @@ class VoicePage(QWidget):
         for s, t in pairs:
             avail = [m for m in for_pair(s, t) if m.installed and not m.builtin]
             if not avail:
-                self._set_hint(
-                    f"还没有 {('中→英' if s == 'zh' else '英→中')} 的本地翻译模型："
-                    "到「模型」页下载对应 OPUS-MT，或用 NLLB / Hy-MT3。", "warn")
+                if {s, t} == {"zh", "en"}:
+                    how = "到「模型」页下载对应 OPUS-MT，或用 NLLB / Hy-MT3。"
+                else:
+                    how = "到「模型」页下载 Hy-MT3（102 语种，推荐）或 NLLB（200 语向）。"
+                self._set_hint(f"还没有 {pair_label(s, t)} 的本地翻译模型：{how}", "warn")
                 return
         if self.hint.text().startswith("还没有"):
             self._set_hint("", "meta")
         # 中→英只有 NLLB / Hy-MT3 时能跑，但单句延迟是 0.3–1 s；
         # OPUS-MT 中→英 只有 123 MB、60 ms，值得单独提示一次。
-        avail = [m for m in for_pair(src, tgt) if m.installed and not m.builtin]
-        if src == "zh" and not any(m.id == "opus-mt-zh-en-int8" for m in avail):
-            self._set_hint(
-                "当前中→英走多语大模型（每句 0.3–1 s）。想要更跟手，"
-                "到「模型」页加下 OPUS-MT 中→英 int8（123 MB）。", "meta")
+        if src == "zh" and tgt == "en":
+            avail = [m for m in for_pair(src, tgt) if m.installed and not m.builtin]
+            if not any(m.id == "opus-mt-zh-en-int8" for m in avail):
+                self._set_hint(
+                    "当前中→英走多语大模型（每句 0.3–1 s）。想要更跟手，"
+                    "到「模型」页加下 OPUS-MT 中→英 int8（123 MB）。", "meta")
 
     def _set_hint(self, text: str, kind: str = "warn") -> None:
         """提示只有一种形态：中性提示块，一句现象 + 一句下一步。
@@ -552,12 +591,26 @@ class VoicePage(QWidget):
             self.pill.set_state("idle", "待机")
             self.go.setText("开始收听")
             self.subtitle.set_listening(False)
+            self.subtitle.clear_partial()
             if not self.sub_check.isChecked():
                 self.subtitle.clear()
 
     def _on_asr_ready(self, name: str, ms: float) -> None:
         tail = f"  {ms/1000:.1f}s" if ms > 200 else ""
         self._set_hint(f"识别模型就绪  {name}{tail}", "meta")
+
+    def _on_partial(self, src: str, speaker: str) -> None:
+        """流式预览：原文先上屏（弱化显示），译文等收句定稿后由 _on_result 补。"""
+        if not src:
+            return
+        self.who_label.setText(speaker)
+        self.who_label.setVisible(bool(speaker))
+        self.src_label.setText(src)
+        self.tgt_label.hide()
+        self.stat_label.hide()
+        if self.sub_check.isChecked():
+            note = f"{speaker}  ·  识别中…" if speaker else "识别中…"
+            self.subtitle.set_partial(src, note)
 
     def _on_result(self, src: str, tgt: str, info: str, speaker: str) -> None:
         self.who_label.setText(speaker)

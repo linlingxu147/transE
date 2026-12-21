@@ -334,14 +334,76 @@ def group_lines(blocks: list[TextBlock]) -> list[TextBlock]:
     return out
 
 
+# 行尾是这些标点，句子已经说完，下一行不该再并进来
+_SENT_END = frozenset(".!?。！？…")
+# 行尾是这些标点，句子还没完（并列、列举、断词连字符）
+_CONT_END = frozenset(",，、;；:：-–—/&")
+# 行首是这些标点，多半是接上一行的余文
+_CONT_START = frozenset(",.;:!?，。；：、)）]」』”’")
+_TRAILING_CLOSE = "\"'”’」』）)]"
+# 句尾虚词：下一行即使以大写开头（专有名词）也多半是同一句的续行
+_DANGLING = frozenset("""
+the a an of to in on at for with from by and or but nor so yet that which who whom
+whose is are was were be been being am has have had having do does did will would
+shall should can could may might must not no as than into onto over under about
+between through during without within against among per via its their his her our
+your my this these those there here if when while where what how
+""".split())
+# 列表项/编号项的开头：新条目一律不并进上一段
+_LIST_START = re.compile(
+    r"^\s*(?:[•·▪◦●○*\-–—]\s+|\d{1,3}[.)、]\s*|[（(]\d{1,3}[）)]\s*)")
+
+
+def _continues_sentence(prev: str, nxt: str) -> bool:
+    """nxt 是不是 prev 所在句子的换行续写。
+
+    只看标点、大小写、句尾虚词这类便宜信号，宁缺毋滥：把独立条目
+    （菜单项、按钮、列表项）误并成一段，底衬会跨行盖掉旁边的控件。
+    """
+    p = (prev or "").strip()
+    n = (nxt or "").strip()
+    if not p or not n or _LIST_START.match(n):
+        return False
+    # 去掉句尾成对的右括号/引号，再看有没有句末标点：如 "…(asr)" 仍是未完句
+    core = p.rstrip(_TRAILING_CLOSE + " ")
+    if not core:
+        return False
+    last = core[-1]
+    if last in _SENT_END:
+        return False
+    first = n[0]
+    # 英文正文换行：下一行小写开头（或行首是闭合标点）几乎必是续行
+    if first.islower() or first in _CONT_START:
+        return True
+    # 上一行以逗号/冒号/分号/连字符断尾：下一行不管大小写都接着它
+    if last in _CONT_END:
+        return True
+    # 上一行停在虚词上、下一行以大写专有名词开头：如 "...developed by" / "Google ..."
+    # 虚词必须是全小写原形（"Save As" 的 As 不算，它只是菜单标签）
+    words = re.findall(r"[A-Za-z][A-Za-z'’\-]*", core)
+    if words and words[-1] in _DANGLING and first.isalnum():
+        return True
+    # 中文没有大小写：行尾无句末标点且前一行够长（不是按钮短标签）才算续行
+    if _CJK.match(last) and _CJK.match(first) and len(re.sub(r"\s", "", p)) >= 10:
+        return True
+    return False
+
+
 def merge_paragraphs(lines: list[TextBlock], max_gap_ratio: float = 0.55,
-                     column_bands: list[tuple[int, int]] | None = None) -> list[TextBlock]:
-    """把左缘对齐、行高一致、间距很小的连续行合成段落，改善长文翻译质量。
+                     column_bands: list[tuple[int, int]] | None = None,
+                     continuation_gap_ratio: float = 1.05) -> list[TextBlock]:
+    """把左缘对齐、行高一致、间距小的连续行合成段落，改善长文翻译质量。
 
     表格里同列的相邻行天然满足"左缘对齐、行高一致、间距小"，会被整列并成
     一个段落——译文于是横跨多行，把这一列的每个单元格都盖掉。检测到列分隔
     时，只要两块都落在同一个单元格宽度内（不横跨列分隔），就不合并。
     通栏正文（横跨列分隔）不受影响，照常合并。
+
+    间距判据分两档：0.55 倍行高以内无条件合并（紧凑段落/列表）；网页正文
+    行高常在 1.6–1.8，OCR 字框间的空白会超过 0.55 倍行高，这时只有文字
+    上明显是同一句的续行（见 _continues_sentence）才放宽到
+    continuation_gap_ratio 倍行高合并。换行被拆开的整段才能一起进翻译，
+    按钮、菜单、表格条目仍各自独立。
     """
     if len(lines) < 2:
         return lines
@@ -353,17 +415,21 @@ def merge_paragraphs(lines: list[TextBlock], max_gap_ratio: float = 0.55,
         last = groups[-1][-1]
         lx, ly, lw, lh = last.rect
         bx, by, bw, bh = b.rect
-        same_height = abs(lh - bh) <= 0.35 * max(lh, bh)
+        max_h = max(lh, bh)
+        same_height = abs(lh - bh) <= 0.35 * max_h
         aligned = abs(lx - bx) <= max(6, 0.12 * max(lw, bw))
         gap = by - (ly + lh)
         # 下界允许轻微重叠：行框高有 1~4px 抖动（hover 下划线/抗锯齿），
         # 若下界贴 0，抖动会让"单行/合并段落"反复翻转，导致整段重翻闪烁。
-        close = -0.2 * max(lh, bh) <= gap <= max_gap_ratio * max(lh, bh)
+        close = -0.2 * max_h <= gap <= max_gap_ratio * max_h
+        # 行距更大的网页正文：只在文字确认是同一句续行时放宽上限
+        follows = (max_gap_ratio * max_h < gap <= continuation_gap_ratio * max_h
+                   and _continues_sentence(last.text, b.text))
         # 同一列带内的相邻行是表格的两个单元格，不是同一段落的后续行。
         in_cell = (bool(column_bands)
                    and not _spans_break(last.rect, column_bands)
                    and not _spans_break(b.rect, column_bands))
-        if same_height and aligned and close and not in_cell:
+        if same_height and aligned and not in_cell and (close or follows):
             groups[-1].append(b)
         else:
             groups.append([b])
@@ -504,8 +570,24 @@ def edge_patch(frame_bgra: np.ndarray, rect: Rect, pad: int = 4) -> np.ndarray |
 
     # 边界还必须落在"背景"上。子块 bbox 的左右邻列可能正是相邻文字的像素，
     # 此时左右都是字色、彼此相近，会通过上面的均匀性检查，但插值会把字色
-    # 横向拉成一条残影横纹。用外扩环中位色当背景基准，任一边界压字即退回实底。
-    ring = frame_bgra[y0:y1, x0:x1 + 1, :3].astype(np.float32).reshape(-1, 3)
+    # 横向拉成一条残影横纹。用外扩框之外再往外一圈的像素取中位色当背景基准，
+    # 任一边界压字即退回实底。
+    # 不能拿框内像素（哪怕是整框或紧贴字形的上下边）算基准：粗体大标题的
+    # 字形能占掉框内一半以上像素，中位色会被拉成灰，这里就会误判边界压字、
+    # 退回半透明底衬，原文透出来变成残影。
+    ring_parts = []
+    for ys, xs in (
+        (slice(max(0, y0 - 2), y0), slice(x0, x1 + 1)),        # 上
+        (slice(y1, min(H, y1 + 2)), slice(x0, x1 + 1)),        # 下
+        (slice(y0, y1), slice(max(0, x0 - 2), x0)),            # 左
+        (slice(y0, y1), slice(x1 + 1, min(W, x1 + 3))),        # 右
+    ):
+        part = frame_bgra[ys, xs, :3]
+        if part.size:
+            ring_parts.append(part.reshape(-1, 3))
+    if not ring_parts:
+        return None
+    ring = np.concatenate(ring_parts, axis=0).astype(np.float32)
     bg = np.median(ring, axis=0)
     if (float(np.abs(left_med - bg).max()) > 28.0
             or float(np.abs(right_med - bg).max()) > 28.0):
@@ -532,9 +614,11 @@ def edge_patch(frame_bgra: np.ndarray, rect: Rect, pad: int = 4) -> np.ndarray |
 def text_color(frame_bgra: np.ndarray, rect: Rect) -> tuple[int, int, int]:
     """估计原文字颜色。
 
-    先求整个区域的中位色当"背景主色"（区域里背景像素远多于文字），
-    再取偏离主色最远的那 10% 像素的中位色当"文字色"。
-    比"取最暗像素"稳：橙底白字的按钮上，最暗的是橙色底，会取错。
+    先定一个"背景主色"，再取偏离主色最远的 10% 像素（文字笔画）的中位色当
+    文字色。比"取最暗像素"稳：橙底白字的按钮上，最暗的是橙色底，会取错。
+    背景主色有两个候选：外扩框整体中位色（对高亮行里的正文更准）和外扩框
+    之外一圈的中位色（对占满框内大半面积的粗体大标题更准），取与框内像素
+    整体更接近的那个——谁更像"大面积底色"就用谁。
     """
     x, y, w, h = rect
     H, W = frame_bgra.shape[:2]
@@ -546,15 +630,34 @@ def text_color(frame_bgra: np.ndarray, rect: Rect) -> tuple[int, int, int]:
     if len(roi) < 8:
         return (235, 235, 235)
 
-    med = np.median(roi, axis=0)
-    dist = np.linalg.norm(roi - med, axis=1)
+    bg = np.array(sample_bg_color(frame_bgra, rect), dtype=np.float32)
+    # 外扩框之外再往外一圈（与 edge_patch 的环同口径）
+    px0, py0 = max(0, x - 4), max(0, y - 4)
+    px1, py1 = min(W, x + w + 4), min(H, y + h + 4)
+    ring_parts = []
+    for ys, xs in (
+        (slice(max(0, py0 - 2), py0), slice(px0, px1)),
+        (slice(py1, min(H, py1 + 2)), slice(px0, px1)),
+        (slice(py0, py1), slice(max(0, px0 - 2), px0)),
+        (slice(py0, py1), slice(px1, min(W, px1 + 2))),
+    ):
+        part = frame_bgra[ys, xs, :3]
+        if part.size:
+            ring_parts.append(part.reshape(-1, 3))
+    if ring_parts:
+        outer = np.median(np.concatenate(ring_parts, axis=0).astype(np.float32), axis=0)
+        if (float(np.median(np.linalg.norm(roi - outer, axis=1)))
+                < float(np.median(np.linalg.norm(roi - bg, axis=1)))):
+            bg = outer
+
+    dist = np.linalg.norm(roi - bg, axis=1)
     thr = np.percentile(dist, 90)
     sel = roi[dist >= thr]
     if len(sel) < 4:
-        return (int(med[0]), int(med[1]), int(med[2]))
+        return (int(bg[0]), int(bg[1]), int(bg[2]))
 
     fg = np.median(sel, axis=0)
     # 文字色和背景太接近（低对比界面）时退回默认值
-    if float(np.linalg.norm(fg - med)) < 24:
-        return (235, 235, 235) if med.mean() < 128 else (32, 32, 32)
+    if float(np.linalg.norm(fg - bg)) < 24:
+        return (235, 235, 235) if bg.mean() < 128 else (32, 32, 32)
     return (int(fg[0]), int(fg[1]), int(fg[2]))

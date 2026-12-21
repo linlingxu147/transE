@@ -8,14 +8,12 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt, QRect, QPoint, Signal
 from PySide6.QtGui import QColor, QFont, QGuiApplication, QPainter, QPen
-from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QHBoxLayout,
-                               QListWidget, QListWidgetItem, QPushButton,
+from PySide6.QtWidgets import (QCheckBox, QHBoxLayout, QPushButton,
                                QPlainTextEdit, QVBoxLayout, QWidget)
 
 from . import win32
-from .learning import VocabBook
 from .uia_text import dpi_scale
-from .ui_kit import Notice, Section, eyebrow, hairline, label, vspace
+from .ui_kit import ComboBox, Notice, Section, eyebrow, hairline, label, vspace
 
 
 class SnipOverlay(QWidget):
@@ -75,50 +73,6 @@ class SnipOverlay(QWidget):
             self.cancelled.emit()
 
 
-class VocabDialog(QDialog):
-    def __init__(self, vocab: VocabBook, parent=None):
-        super().__init__(parent)
-        self.vocab = vocab
-        self.setWindowTitle(f"生词本 · {len(vocab)} 词")
-        self.resize(420, 480)
-        lay = QVBoxLayout(self)
-        self.list = QListWidget()
-        self._fill()
-        row = QHBoxLayout()
-        self.btn_del = QPushButton("删除选中")
-        self.btn_export = QPushButton("导出 Markdown")
-        self.btn_close = QPushButton("关闭")
-        row.addWidget(self.btn_del)
-        row.addWidget(self.btn_export)
-        row.addWidget(self.btn_close)
-        lay.addWidget(self.list)
-        lay.addLayout(row)
-        self.btn_del.clicked.connect(self._del)
-        self.btn_export.clicked.connect(self._export)
-        self.btn_close.clicked.connect(self.accept)
-
-    def _fill(self):
-        self.list.clear()
-        for it in self.vocab.all():
-            item = QListWidgetItem(f"{it['word']}  —  {it['meaning'] or '（待补）'}")
-            item.setData(Qt.ItemDataRole.UserRole, it["word"])
-            self.list.addItem(item)
-
-    def _del(self):
-        item = self.list.currentItem()
-        if item:
-            self.vocab.remove(item.data(Qt.ItemDataRole.UserRole))
-            self._fill()
-            self.setWindowTitle(f"生词本 · {len(self.vocab)} 词")
-
-    def _export(self):
-        from pathlib import Path
-        from PySide6.QtWidgets import QFileDialog
-        path, _ = QFileDialog.getSaveFileName(self, "导出生词本", "vocab.md", "Markdown (*.md)")
-        if path:
-            self.vocab.export_md(Path(path))
-
-
 class LabPage(QWidget):
     vlm_log = Signal(str)       # worker → GUI：状态行
     vlm_result = Signal(str)    # worker → GUI：精读结果
@@ -173,7 +127,7 @@ class LabPage(QWidget):
         row3 = QHBoxLayout()
         row3.setSpacing(8)
         row3.addWidget(label("模式", "rowlabel"))
-        self.vlm_mode = QComboBox()
+        self.vlm_mode = ComboBox()
         self.vlm_mode.addItems(["文字", "表格"])
         self.vlm_mode.setFixedWidth(96)
         row3.addWidget(self.vlm_mode)

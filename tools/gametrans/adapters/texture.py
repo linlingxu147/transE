@@ -171,7 +171,6 @@ def _qwen_boxes(path: Path) -> list[dict]:
     PaddleOCR-VL 认字最准但不给框，Qwen3-VL 认字略差却能给 bbox_2d。
     两者配合：框用 Qwen 的，字用 Paddle 的。
     """
-    import json
     import os
     if os.environ.get("TRANSE_TEXTURE_VLM", "1") == "0":
         return []

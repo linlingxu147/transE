@@ -211,7 +211,9 @@ class TranslateService:
                  glossary: Glossary | None = None, use_glossary: bool = True,
                  auto_lang: bool = True):
         self.cache = cache
-        self.primary = primary
+        self._primary_lock = threading.Lock()
+        self._primary = primary
+        self._stats_lock = threading.Lock()
         self.fallback = fallback or DictTranslator()
         self.glossary = glossary if glossary is not None else Glossary()
         self.use_glossary = use_glossary
@@ -226,6 +228,41 @@ class TranslateService:
         # 屏幕语境监督环（System2）注入的动态术语表：{topic, register, glossary}。
         # 由 supervisor 在窗口/页面切换时异步刷新；快环逐行翻译时优先精确命中。
         self.screen_context: dict = {}
+
+    @property
+    def primary(self):
+        return self._primary
+
+    @primary.setter
+    def primary(self, value) -> None:
+        # 换引擎都在 GUI 线程做，工作线程在 translate() 入口取一次快照，
+        # 加锁只是保证赋值本身原子、不被拆成半更新状态。
+        with self._primary_lock:
+            self._primary = value
+        self._release_redundant_multi(value)
+
+    @staticmethod
+    def _covers_all_langs(engine) -> bool:
+        """主引擎是否自己就能吃所有源语（NLLB / Hy-MT3 等多语模型）。"""
+        return getattr(getattr(engine, "spec", None), "src", "") == "*"
+
+    def _release_redundant_multi(self, value) -> None:
+        """主引擎自己就是多语模型时释放备用多语引擎。
+
+        NLLB 被选作主引擎的同时，多语备用引擎也会加载一份同样的 NLLB，
+        两份完整会话同时常驻（合计 7 GB+ 提交内存）。主引擎覆盖全部源语后
+        translate() 根本不会再走 multi，留着只会把内存和提交额度吃光。
+        """
+        if value is None or not self._covers_all_langs(value):
+            return
+        with self._multi_lock:
+            old = self.multi
+            self.multi = None
+        if old is not None and hasattr(old, "close"):
+            try:
+                old.close()
+            except Exception:
+                pass
 
     def set_screen_context(self, topic: str = "", register: str = "ui",
                            glossary: dict | None = None) -> None:
@@ -242,7 +279,23 @@ class TranslateService:
         return g.get(text.strip().lower().rstrip(".:!?"))
 
     def _tally(self, engine: str, n: int = 1) -> None:
-        self.engine_counts[engine] = self.engine_counts.get(engine, 0) + n
+        with self._stats_lock:
+            self.engine_counts[engine] = self.engine_counts.get(engine, 0) + n
+
+    def _publish_stats(self, error: str, degraded: bool, engine: str,
+                       ms: float, counts: dict[str, int]) -> None:
+        """发布本轮诊断（兼容属性）并合并引擎计数。
+
+        实例属性只代表"最近完成的一轮"；并发请求要拿自己这轮的诊断，必须
+        用 translate(..., stats=dict) —— 本方法不会替并发方区分归属。
+        """
+        with self._stats_lock:
+            self.last_error = error
+            self.degraded = degraded
+            self.last_engine = engine
+            self.last_ms = ms
+            for k, n in counts.items():
+                self.engine_counts[k] = self.engine_counts.get(k, 0) + n
 
     @staticmethod
     def _fire(on_line, i: int, val: str) -> None:
@@ -254,20 +307,41 @@ class TranslateService:
                 pass
 
     def translate(self, texts: list[str], target: str = "zh",
-                  on_line=None, allow_multi: bool = True) -> list[str]:
+                  on_line=None, allow_multi: bool = True,
+                  stats: dict | None = None) -> list[str]:
         """on_line(i, 译文)：第 i 行就绪即回调（缓存/词表命中立即触发，
         模型行走引擎流式）。返回值仍是完整逐行结果，供上层做最终一致化。
 
         allow_multi=False：不许为这批文本冷启动多语备用引擎。翻译膜这类
         即时交互用它——没主引擎时宁可只出词表结果，也不让用户等 10s 启动。
+
+        stats：可选 dict，本调用结束时写入 error / degraded / engine / ms。
+        并发调用（流水线 + 悬停 + Lens + 桥接）时每个调用方拿自己的本轮
+        诊断，不再互相覆盖 last_error/degraded。
         """
         import time
         t0 = time.perf_counter()
         results: list[str | None] = [None] * len(texts)
-        self.last_error = ""
-        self.degraded = False
+        last_error = ""
+        degraded = False
         engines: list[str] = []
-        scope = getattr(self.primary, "name", "") or "dict"
+        counts: dict[str, int] = {}
+        # 入口快照主引擎：调用期间 GUI 线程切模型不影响本轮 scope 与 _call_primary
+        # 指向同一对象，也不会把新引擎译文写进旧模型 scope。
+        primary = self.primary
+
+        def tally(engine: str, n: int = 1) -> None:
+            counts[engine] = counts.get(engine, 0) + n
+
+        def publish(engine_name: str) -> None:
+            ms = (time.perf_counter() - t0) * 1000
+            self._publish_stats(last_error, degraded, engine_name, ms, counts)
+            if stats is not None:
+                stats.clear()
+                stats.update({"error": last_error, "degraded": degraded,
+                              "engine": engine_name, "ms": ms})
+
+        scope = getattr(primary, "name", "") or "dict"
 
         # 0) 自动判语：与目标同语直接回填，不进缓存也不喂模型
         if self.auto_lang:
@@ -277,7 +351,7 @@ class TranslateService:
                 if det and target.startswith(det):
                     results[i] = t
                     engines.append(f"skip:{det}")
-                    self._tally(f"skip:{det}")
+                    tally(f"skip:{det}")
                     self._fire(on_line, i, t)
 
         # 1) 缓存（主引擎 scope + 多语引擎 scope 都查）
@@ -292,9 +366,8 @@ class TranslateService:
                 results[i] = v
                 self._fire(on_line, i, v)
         if all(r is not None for r in results):
-            self.last_engine = "cache"
-            self._tally("cache", len(texts))
-            self.last_ms = (time.perf_counter() - t0) * 1000
+            tally("cache", len(texts))
+            publish("cache")
             return [r for r in results]  # type: ignore[misc]
 
         # 2) 术语精确命中（屏幕语境术语表优先，其次内置词表）
@@ -311,7 +384,7 @@ class TranslateService:
                 if hit:
                     results[i] = hit
                     self.cache.put(t, target, hit, scope)
-                    self._tally("glossary")
+                    tally("glossary")
                     engines.append("glossary")
                     self._fire(on_line, i, hit)
 
@@ -330,13 +403,15 @@ class TranslateService:
                 # 多语主引擎（Hy-MT3 / NLLB，spec.src=="*"）自己就能吃任何
                 # 源语，不能因"检测语向 != 默认语向"绕去慢速备用引擎
                 primary_multi = getattr(
-                    getattr(self.primary, "spec", None), "src", "") == "*"
+                    getattr(primary, "spec", None), "src", "") == "*"
                 use_multi = (allow_multi and bool(det) and not primary_multi
-                             and det != self._default_src() and self._capable(det))
-                can_primary = self.primary is not None and not use_multi and self._capable(det)
+                             and det != self._default_src(primary)
+                             and self._capable(det, primary))
+                can_primary = (primary is not None and not use_multi
+                               and self._capable(det, primary))
                 if use_multi or can_primary:
                     try:
-                        if use_multi or self.primary is None:
+                        if use_multi or primary is None:
                             eng_obj = self._get_multi()
                             done = eng_obj.translate(todo, target, source=det)
                             gscope = getattr(eng_obj, "name", mscope)
@@ -358,19 +433,20 @@ class TranslateService:
 
                             done = self._call_primary(
                                 todo, target, det,
-                                on_line=cb if on_line is not None else None)
-                            eng_obj = self.primary
+                                on_line=cb if on_line is not None else None,
+                                primary=primary)
+                            eng_obj = primary
                         eng = getattr(eng_obj, "name", "primary")
                         engines.append(eng)
-                        self._tally(eng, len(todo))
+                        tally(eng, len(todo))
                     except Exception as exc:  # 降级，不抛出
-                        self.last_error = f"{type(exc).__name__}: {exc}"
+                        last_error = f"{type(exc).__name__}: {exc}"
                         done = None
-                elif self.primary is not None:
+                elif primary is not None:
                     # 定向模型语向不匹配：保留原文并明确标注，不硬翻出幻觉
                     done = list(todo)
                     engines.append(f"nomodel:{det}")
-                    self._tally(f"nomodel:{det}", len(todo))
+                    tally(f"nomodel:{det}", len(todo))
                     for idx in idxs:
                         results[idx] = texts[idx]
                     continue
@@ -378,8 +454,8 @@ class TranslateService:
                 if done is None:
                     done = self.fallback.translate(todo, target)
                     engines.append("dict(fallback)")
-                    self._tally("dict", len(todo))
-                    self.degraded = True
+                    tally("dict", len(todo))
+                    degraded = True
                     # 兜底产物绝不写进模型 scope：引擎一崩（实测 llama-server
                     # 的 CUDA error 会直接带走进程），词表结果就顶着模型的名字
                     # 永久留在缓存里，引擎恢复后也只读到这些半成品——用户看到
@@ -389,9 +465,9 @@ class TranslateService:
                     # 行数对不上（引擎少吐/多吐）：zip 会静默截断、剩下的原文被
                     # 回填，但"第 i 行译文属于第 i 行原文"这层对应已经不可信，
                     # 整批都不落库；流式期间攒下的好译文只留在本轮结果里
-                    self.last_error = (f"{put_scope} 行数不符：要 {len(todo)} 行，"
-                                       f"回 {len(done)} 行")
-                    self.degraded = True
+                    last_error = (f"{put_scope} 行数不符：要 {len(todo)} 行，"
+                                  f"回 {len(done)} 行")
+                    degraded = True
                     for idx in idxs:
                         results[idx] = streamed.get(idx, texts[idx])
                     continue
@@ -409,8 +485,8 @@ class TranslateService:
                         salvaged = self.fallback.translate([src], target)[0].strip()
                         results[idx] = salvaged or src
                         engines.append("guard")
-                        self._tally("guard")
-                        self.degraded = True
+                        tally("guard")
+                        degraded = True
                         continue
                     if not val:
                         # 引擎没吐出内容：回填原文但不入缓存，留给下次重试
@@ -419,19 +495,20 @@ class TranslateService:
                     results[idx] = val
                     self.cache.put(src, target, val, put_scope)
 
-        self.last_engine = "+".join(dict.fromkeys(engines)) or "cache"
-        self.last_ms = (time.perf_counter() - t0) * 1000
+        engine_name = "+".join(dict.fromkeys(engines)) or "cache"
+        publish(engine_name)
         return [r if r is not None else texts[i] for i, r in enumerate(results)]
 
     # ---------------- 自动判语路由 ----------------
-    def _default_src(self) -> str:
-        spec = getattr(self.primary, "spec", None)
+    def _default_src(self, primary=None) -> str:
+        p = self.primary if primary is None else primary
+        spec = getattr(p, "spec", None)
         return getattr(spec, "src", "") or "en"
 
-    def _capable(self, det: str) -> bool:
+    def _capable(self, det: str, primary=None) -> bool:
         """当前引擎组合能不能吃这个源语。"""
-        p = self.primary
-        if det in ("", self._default_src()) and p is not None:
+        p = self.primary if primary is None else primary
+        if det in ("", self._default_src(p)) and p is not None:
             return True
         if p is None and det in ("", "en"):
             return True                      # 词典兜底只认 en
@@ -472,24 +549,31 @@ class TranslateService:
             return self.multi
 
     def warm_multi(self) -> None:
-        """启动时后台预热多语引擎，避免第一条日语卡在加载上。"""
+        """启动时后台预热多语引擎，避免第一条日语卡在加载上。
+
+        主引擎自己就能吃所有源语（spec.src == "*"，NLLB / Hy-MT3）时跳过：
+        以前 NLLB 当主引擎还照样再把 NLLB 加载一份，进程提交内存 7.5 GB，
+        被系统换出后切页就是长时间的调页卡顿（同一份权重也没必要驻留两份）。
+        """
         try:
+            if self._covers_all_langs(self.primary):
+                return
             if self._multi_spec() is not None:
                 self._get_multi()
         except Exception:
             pass
 
     def _call_primary(self, todo: list[str], target: str, det: str,
-                      on_line=None) -> list[str]:
-        src = det or self._default_src()
-        if on_line is not None and self._accepts("on_line"):
-            return self.primary.translate(todo, target, source=src,
-                                          on_line=on_line)
-        if self._accepts("source"):
-            return self.primary.translate(todo, target, source=src)
-        return self.primary.translate(todo, target)
+                      on_line=None, primary=None) -> list[str]:
+        p = self.primary if primary is None else primary
+        src = det or self._default_src(p)
+        if on_line is not None and self._accepts("on_line", p):
+            return p.translate(todo, target, source=src, on_line=on_line)
+        if self._accepts("source", p):
+            return p.translate(todo, target, source=src)
+        return p.translate(todo, target)
 
-    def _accepts(self, name: str) -> bool:
+    def _accepts(self, name: str, primary=None) -> bool:
         """当前主引擎的 translate() 收不收这个关键字参数。
 
         以前靠 `except TypeError` 探测能力：引擎内部真正的 TypeError
@@ -497,10 +581,36 @@ class TranslateService:
         于是整批再跑一遍——慢一倍，还把真 bug 吞进肚子里。签名拿不到时
         （C 扩展、包装对象）按老行为返回 True，由外层 except 兜底降级。
         """
+        p = self.primary if primary is None else primary
         try:
-            params = inspect.signature(self.primary.translate).parameters
+            params = inspect.signature(p.translate).parameters
         except (TypeError, ValueError):
             return True
         if name in params:
             return True
         return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def translate_with_stats(service, texts: list[str], target: str = "zh",
+                         **kwargs) -> tuple[list[str], dict]:
+    """调 translate 并拿本轮诊断，兼容不接 `stats` 参数的旧服务/测试替身。
+
+    返回 (译文列表, {error, degraded, engine, ms})。
+    """
+    try:
+        params = inspect.signature(service.translate).parameters
+        accepts = ("stats" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()))
+    except (TypeError, ValueError):
+        accepts = False
+    if accepts:
+        info: dict = {}
+        out = service.translate(texts, target, stats=info, **kwargs)
+        return out, info
+    out = service.translate(texts, target, **kwargs)
+    return out, {
+        "error": str(getattr(service, "last_error", "") or ""),
+        "degraded": bool(getattr(service, "degraded", False)),
+        "engine": str(getattr(service, "last_engine", "-") or "-"),
+        "ms": float(getattr(service, "last_ms", 0.0) or 0.0),
+    }

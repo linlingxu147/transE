@@ -384,9 +384,16 @@ class FilesPage(QWidget):
         self._refresh_chip()
 
     def shutdown(self) -> None:
-        """关窗时不再写队列，线程是 daemon，让进程自己收尾。"""
+        """先置取消位，再等工作线程收尾。
+
+        线程是 daemon：进程退出时不会等它，正写到一半的输出就会截断。现在
+        文件本身都写临时文件再 os.replace，这里再 join 一小会儿让当前文件
+        正常收口/清理临时文件；真的卡在模型里也不阻塞关窗。"""
         if self._cancel is not None:
             self._cancel.set()
+        t = self._thread
+        if t is not None and t.is_alive():
+            t.join(timeout=2.0)
 
     def _refresh_chip(self) -> None:
         tgt = (self.get_target() or "zh").lower()
@@ -458,6 +465,12 @@ class FilesPage(QWidget):
         self.progress.setValue(0)
         self.progress.show()
         self._say(f"准备翻译 {len(files)} 个文件…")
+        # 会话式懒加载：第一次真正翻译时才触发当前选中引擎的加载
+        if self.mgr is not None and hasattr(self.mgr, "ensure_started"):
+            try:
+                self.mgr.ensure_started()
+            except Exception:
+                pass
 
         svc, mgr = self.service, self.mgr
         target = self.get_target()

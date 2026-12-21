@@ -211,18 +211,23 @@ def fake_run(wav: Path, direction: str, model: str, device: str,
     voice.notice.connect(lambda t: print(f"  提示 {t}") if t else None)
 
     t0 = time.time()
-    last = t0
+    drained_at: float | None = None   # 音频喂完/上一条结果之后的静默起点
     seen = 0
     voice.start()
     while time.time() - t0 < 150:
         app.processEvents()
         if len(got) != seen:  # 只有新结果才刷新静默计时
             seen = len(got)
-            last = time.time()
-        # 音频喂完且安静 5 秒就收工，不必等满超时
+            drained_at = time.time()
+        # 静默计时必须从「预热结束、采集真正开始拉数据之后」算起：
+        # voice.start() 是异步的，中文单段样例只有 5.6s，预热耗时如果算进
+        # 静默里，音频刚喂完就会立刻 break，定稿还没出就收工（误报 0 条）。
         cap = getattr(Fake, "last", None)
-        if cap is not None and not cap.q and voice.state_name != "working" \
-                and time.time() - last > 5:
+        if cap is not None and drained_at is None and not cap.q:
+            drained_at = time.time()
+        # 音频喂完且安静 5 秒就收工，不必等满超时
+        if drained_at is not None and voice.state_name != "working" \
+                and time.time() - drained_at > 5:
             break
         time.sleep(0.05)
     voice.stop()

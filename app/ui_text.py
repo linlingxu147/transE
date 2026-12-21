@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
 )
 
 from .glyphs import icon, icon_size
+from .translate import translate_with_stats
 from .ui_kit import INK_DIM, Section, eyebrow, hairline, label, vspace
 
 _TARGET_NAMES = {"zh": "中文", "zh-cn": "中文", "en": "英文", "ja": "日文",
@@ -24,7 +25,7 @@ _IDLE_HINT = "就绪 · Ctrl+Enter 翻译"
 
 
 class _Bridge(QObject):
-    done = Signal(int, list, float, str)     # run token, 译文, 耗时, 引擎
+    done = Signal(int, list, float, str, bool, str)  # token, 译文, 耗时, 引擎, 降级, 错误
     fail = Signal(int, str)
 
 
@@ -70,7 +71,7 @@ class TextPage(QWidget):
         self.lens_btn.setIcon(icon("crop", INK_DIM, 15))
         self.lens_btn.setIconSize(icon_size(15))
         self.lens_btn.setToolTip(
-            "框选任意屏幕区域：翻译 / 提取表格（Ctrl+Alt+Q；Esc 取消）")
+            "框选任意屏幕区域：翻译 / 原位翻译 / 提取表格（Ctrl+Alt+Q；Esc 取消）")
         self.go = QPushButton("翻译")
         self.go.setObjectName("primary")
         self.go.setMinimumWidth(108)
@@ -191,6 +192,12 @@ class TextPage(QWidget):
         self._run_token += 1
         token = self._run_token
         self._run_finished = False
+        # 会话式懒加载：第一次真正翻译时才触发当前选中引擎的加载
+        if self.mgr is not None and hasattr(self.mgr, "ensure_started"):
+            try:
+                self.mgr.ensure_started()
+            except Exception:
+                pass
         if self.service.primary is None and getattr(self.mgr, "busy", False):
             self._set_info("翻译模型加载中…（首次约几秒）")
 
@@ -203,13 +210,12 @@ class TextPage(QWidget):
             t0 = time.perf_counter()
             try:
                 if svc.primary is None and self.mgr is not None:
+                    # 只等工作线程/GUI 线程把引擎挂上 svc.primary，绝不在工作
+                    # 线程里写 svc.primary（服务状态归 GUI 线程）。
                     deadline = time.time() + 120
                     while svc.primary is None and time.time() < deadline:
-                        eng = getattr(self.mgr, "engine", None)
-                        if eng is not None:
-                            svc.primary = eng
-                            break
-                        if not getattr(self.mgr, "busy", False):
+                        if (not getattr(self.mgr, "busy", False)
+                                and getattr(self.mgr, "engine", None) is None):
                             break
                         time.sleep(0.05)
                     if svc.primary is None and not self._dict_only():
@@ -218,9 +224,11 @@ class TextPage(QWidget):
                             "本地翻译模型还没就绪（首次加载较慢，或上次加载失败）。"
                             "到「模型」页确认引擎状态后再试一次。")
                         return
-                res = svc.translate(lines, target)
+                res, info = translate_with_stats(svc, lines, target)
                 bridge.done.emit(token, res, (time.perf_counter() - t0) * 1000,
-                                 svc.last_engine)
+                                 info.get("engine", "-"),
+                                 bool(info.get("degraded", False)),
+                                 str(info.get("error", "") or ""))
             except Exception as exc:
                 bridge.fail.emit(token, f"{type(exc).__name__}: {exc}")
 
@@ -230,20 +238,20 @@ class TextPage(QWidget):
         spec = getattr(self.mgr, "spec", None)
         return bool(getattr(spec, "builtin", False))
 
-    def _on_done(self, token: int, res: list, ms: float, engine: str) -> None:
+    def _on_done(self, token: int, res: list, ms: float, engine: str,
+                 degraded: bool = False, err: str = "") -> None:
         if token != self._run_token:
             return
         self._run_finished = True
         self.out.setPlainText("\n".join(res))
-        eng = engine.replace("local:", "").replace("glossary+", "词表+")
+        eng = str(engine or "-").replace("local:", "").replace("glossary+", "词表+")
         if eng == "cache":
             eng = "缓存"
         base = f"{len(res)} 段 · 翻译 {ms:.0f}ms · {eng}"
-        err = getattr(self.service, "last_error", "")
         if err:
             self._set_info(
                 f"{base} · 本地引擎出错，部分行保留原文：{err[:60]}", "warn")
-        elif getattr(self.service, "degraded", False):
+        elif degraded:
             self._set_info(f"{base} · 部分行没译出来，已保留原文", "warn")
         else:
             self._set_info(base)

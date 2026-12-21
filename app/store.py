@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import copy
 import threading
 from dataclasses import dataclass, field
 
@@ -73,6 +74,7 @@ class Region:
     fg: tuple = (235, 235, 235)   # BGR
     patch: np.ndarray | None = None
     src_px: float = 0.0           # 反推的原文字号，供覆盖层继承
+    style_rev: int = 0            # 底衬/字色/贴片重采样代数，供覆盖层判重绘
     meta: dict = field(default_factory=dict)
 
     @property
@@ -88,8 +90,18 @@ class RegionStore:
         self.ocr_calls = 0
 
     def snapshot(self) -> list[Region]:
+        """返回列表快照：每项是浅拷贝（meta 也复制），不暴露活对象。
+
+        OCR 线程在改 rect/src/tgt/meta，调用方若拿活对象逐字段读，会读到
+        "新 rect + 旧 tgt"这种撕裂组合；拷贝一次成本很低（几十项）。
+        """
         with self._lock:
-            return list(self._regions.values())
+            out = []
+            for r in self._regions.values():
+                snap = copy.copy(r)
+                snap.meta = dict(r.meta)
+                out.append(snap)
+            return out
 
     def get(self, rid: int) -> Region | None:
         with self._lock:
@@ -270,6 +282,9 @@ class RegionStore:
                         region.bg = sample_bg_color(frame, region.rect)
                         region.fg = text_color(frame, region.rect)
                         region.patch = edge_patch(frame, region.rect)
+                        # 文字没变、只换底色/高亮时 rev 不动；递增 style_rev
+                        # 让覆盖层知道底衬变了要重绘，否则旧贴片会一直残留。
+                        region.style_rev += 1
 
             return pending
 

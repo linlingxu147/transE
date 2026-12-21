@@ -33,7 +33,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from .log import get_logger, setup_logging
-from .translate import LLMTranslator, TranslateService, TranslationCache
+from .translate import (LLMTranslator, TranslateService,
+                       TranslationCache, translate_with_stats)
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
@@ -247,11 +248,18 @@ class _Handler(BaseHTTPRequestHandler):
                                       f" (<= {MAX_TEXT_LEN} chars), target in {sorted(TARGETS)}"})
             return
         bs: BridgeServer = self.server.service
+        # 按需会话：首次请求才加载当前选中的本地引擎；加载失败/无模型时由调用方回退
+        ensure = getattr(bs, "ensure_engine", None)
+        if callable(ensure):
+            try:
+                ensure()
+            except Exception:
+                get_logger("bridge").warning("按需加载引擎失败", exc_info=True)
         t0 = time.perf_counter()
         try:
             # 引擎内部自带锁（Marian._lock / llama RLock），缓存线程安全，
             # 这里可与桌面流水线并发调用，不必再串行化。
-            results = bs.service.translate(texts, target)
+            results, info = translate_with_stats(bs.service, texts, target)
         except Exception as exc:
             get_logger("bridge").warning("翻译请求失败", exc_info=True)
             self._send(500, {"ok": False,
@@ -260,7 +268,7 @@ class _Handler(BaseHTTPRequestHandler):
         bs.requests += 1
         self._send(200, {
             "ok": True, "results": results,
-            "engine": bs.service.last_engine,
+            "engine": info.get("engine", "-"),
             "ms": round((time.perf_counter() - t0) * 1000, 1),
         })
 
@@ -279,11 +287,13 @@ class BridgeServer:
     def __init__(self, service: TranslateService, engine_info,
                  port: int = DEFAULT_PORT, mode: str = "embedded",
                  target_lang: str = "zh", cfg: dict | None = None,
-                 allowed_origins: frozenset[str] | None = None):
+                 allowed_origins: frozenset[str] | None = None,
+                 ensure_engine=None):
         self.service = service
         self.allowed_origins = (frozenset(allowed_origins) if allowed_origins is not None
                                 else extension_origins(cfg))
         self.engine_info = engine_info      # callable → dict，随引擎切换实时变
+        self.ensure_engine = ensure_engine  # callable | None，请求时按需加载本地引擎
         self.mode = mode
         self.target_lang = target_lang
         self.started_at = time.time()

@@ -46,6 +46,12 @@ gdi32.BitBlt.argtypes = [
     wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
     wintypes.HDC, ctypes.c_int, ctypes.c_int, wintypes.DWORD,
 ]
+MONITOR_DEFAULTTONEAREST = 2
+user32.MonitorFromPoint.restype = ctypes.c_void_p
+user32.MonitorFromPoint.argtypes = [wintypes.POINT, wintypes.DWORD]
+user32.GetMonitorInfoW.restype = wintypes.BOOL
+user32.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+
 user32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
 user32.PrintWindow.restype = wintypes.BOOL
 user32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
@@ -74,6 +80,37 @@ class BITMAPINFOHEADER(ctypes.Structure):
 
 class BITMAPINFO(ctypes.Structure):
     _fields_ = [("bmiHeader", BITMAPINFOHEADER), ("bmiColors", wintypes.DWORD * 3)]
+
+
+class MONITORINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("rcMonitor", wintypes.RECT),
+        ("rcWork", wintypes.RECT),
+        ("dwFlags", wintypes.DWORD),
+    ]
+
+
+def monitor_rect_at(x: int, y: int) -> tuple[int, int, int, int] | None:
+    """物理坐标所在显示器的完整矩形（物理像素）。
+
+    Qt 的 screen.geometry() 是逻辑坐标，多屏混合缩放时「逻辑×dpr」并不等于
+    物理原点（各屏逻辑桌面是拼接出来的）。要判断一块物理矩形有没有跨出
+    显示器，只能问 Win32：进程已设 per-monitor DPI aware，返回值就是物理像素。
+    """
+    try:
+        hmon = user32.MonitorFromPoint(
+            wintypes.POINT(int(x), int(y)), MONITOR_DEFAULTTONEAREST)
+        if not hmon:
+            return None
+        info = MONITORINFO()
+        info.cbSize = ctypes.sizeof(MONITORINFO)
+        if not user32.GetMonitorInfoW(hmon, ctypes.byref(info)):
+            return None
+        r = info.rcMonitor
+        return (int(r.left), int(r.top), int(r.right - r.left), int(r.bottom - r.top))
+    except Exception:
+        return None
 
 
 @dataclass(frozen=True)

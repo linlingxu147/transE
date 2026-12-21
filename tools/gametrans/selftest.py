@@ -150,9 +150,68 @@ def test_locres() -> list[str]:
     return errs
 
 
+def test_text_formats() -> list[str]:
+    """新增文本/配置/脚本适配器：抽取 + 按 path 回写 + 原编码保留 + 嗅探消歧。"""
+    errs: list[str] = []
+    from .adapters.ini_table import IniAdapter
+    from .adapters.lua_table import LuaAdapter
+    from .adapters.po_table import PoAdapter
+    from .adapters.xml_table import XmlAdapter
+    from .adapters.yaml_table import YamlAdapter
+    from .adapters import pick
+
+    cases = [
+        ("po", PoAdapter(), "messages.po",
+         'msgctxt "menu"\nmsgid "Start Game"\nmsgstr ""\n\nmsgid "Gold: {0}"\nmsgstr ""\n'),
+        ("xml", XmlAdapter(), "strings.xml",
+         '<resources>\n <string name="start">Start Game</string>\n</resources>\n'),
+        ("yaml", YamlAdapter(), "ui.yaml", 'menu:\n  start: "Start Game"\n  quit: Quit Game\n'),
+        ("ini", IniAdapter(), "config.ini", '[Menu]\nStart=Start Game\nQuit = Quit Game\n'),
+        ("lua", LuaAdapter(), "lang.lua", 'local L = {\n  start = "Start Game",\n}\n'),
+    ]
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        for name, ad, fname, body in cases:
+            p = root / fname
+            p.write_text(body, encoding="utf-8")
+            units, doc = ad.extract(p, fname)
+            if not units:
+                errs.append(f"{name} 未抽到任何单元")
+                continue
+            tr = {u.path: "译：" + u.source for u in units}
+            out = root / ("out_" + fname)
+            if ad.repack(doc, tr, out) != len(units):
+                errs.append(f"{name} 回写条数不符")
+            back = out.read_text(encoding="utf-8")
+            if any(("译：" + u.source) not in back for u in units):
+                errs.append(f"{name} 回写内容缺失")
+        # cp932 编码的 INI：探测 + 原编码回写
+        p = root / "jp.ini"
+        p.write_bytes("[Menu]\nStart=はじめる\n".encode("cp932"))
+        from .encoding import read_text as read_text_detected, write_text as write_text_detected
+        tf = read_text_detected(p)
+        if tf.codec != "cp932":
+            errs.append(f"cp932 探测错误：{tf.codec}")
+        # 用 cp932 可编码的日文改写，验证回写仍用 cp932（编码字节保留）
+        write_text_detected(p, tf, tf.text.replace("はじめる", "はじめる！"))
+        if "はじめる！".encode("cp932") not in p.read_bytes():
+            errs.append("cp932 回写编码未保留")
+        # .strings 嗅探消歧
+        apple = root / "Apple.strings"
+        apple.write_text('"k" = "Hello";\n', encoding="utf-8")
+        plain = root / "Plain.strings"
+        plain.write_text("Open Menu\nQuit Game\n", encoding="utf-8")
+        if pick(apple).name != "apple_strings":
+            errs.append("Apple .strings 嗅探未命中")
+        if pick(plain).name != "text":
+            errs.append("逐行 .strings 被误判为 Apple 格式")
+    return errs
+
+
 def run() -> int:
     all_errs: list[str] = []
-    for name, fn in (("marshal", test_marshal), ("locres", test_locres)):
+    for name, fn in (("marshal", test_marshal), ("locres", test_locres),
+                     ("text_formats", test_text_formats)):
         try:
             errs = fn()
         except (MarshalError, LocresError) as e:

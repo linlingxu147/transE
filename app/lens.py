@@ -1,10 +1,12 @@
-"""Lens —— 框选理解：翻译 / 提取表格 / 解释（beta）。
+"""Lens —— 框选理解：翻译 / 原位翻译 / 提取表格。
 
 像素通道的双车道分工（实测见 lab/RESEARCH.md §3）：
   * 快车道 Windows.Media.Ocr：20 ms 级，翻译默认走这里；
   * 密车道 RapidOCR（app/ocr.py 共享引擎）：约 1 s，但小号粗体表头不漏，
     表格提取必须走这里，翻译快车道空结果时也用它兜底。
 
+原位翻译把译文直接画回选区底图：底衬/字色/贴片与覆盖层同一套渲染，
+产出可复制、可另存的译文图。
 表格重建是纯几何算法（行聚类 + 左缘列聚类），零模型、零幻觉；
 结果同时产出 Markdown 预览与 TSV / CSV 剪贴板文本，粘贴进 Excel 即为网格。
 """
@@ -14,41 +16,40 @@ import csv
 import ctypes
 import html
 import io
-import json
 import os
 import threading
 import time
-import urllib.request
 from ctypes import wintypes
 
 import numpy as np
 
-from PySide6.QtCore import QPoint, QRect, Qt, QTimer, Signal
+from PySide6.QtCore import QPoint, QRect, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor, QFont, QGuiApplication, QImage, QPainter, QPixmap,
 )
 from PySide6.QtWidgets import (
-    QApplication, QButtonGroup, QHBoxLayout, QLabel, QPlainTextEdit,
-    QPushButton, QStackedWidget, QTextBrowser, QVBoxLayout, QWidget,
+    QApplication, QButtonGroup, QFileDialog, QHBoxLayout, QLabel,
+    QPlainTextEdit, QPushButton, QStackedWidget, QTextBrowser, QVBoxLayout,
+    QWidget,
 )
 
 from . import win32
 from .log import get_logger
 from .ocr import shared_engine
+from .overlay import OverlayItem, bgra_to_qimage, paint_items
+from .store import src_px_of
+from .translate import translate_with_stats
 from .ui_kit import (
     ACCENT, ACCENT_HI, ACCENT_HOVER, ACCENT_TEXT, FONT_MONO, FONT_UI, INK,
     INK_DIM, INK_FAINT, R3, R4, SLIP, SLIP_2, SLIP_LINE,
 )
 from .vision import (
-    TextBlock, group_lines, looks_like_code, merge_paragraphs,
-    should_translate,
+    TextBlock, edge_patch, group_lines, looks_like_code, merge_paragraphs,
+    sample_bg_color, should_translate, text_color,
 )
 from .win_ocr import OcrLine, WindowsOcr
 
-MODES = (("translate", "翻译"), ("table", "提取表格"), ("explain", "解释 β"))
-
-LLM_SYSTEM = ("你是屏幕理解助手。只根据给出的 OCR 文本作答，用简体中文，"
-              "3-6 句；先给结论，再指出关键字段与数字。不要编造看不见的内容。")
+MODES = (("translate", "翻译"), ("inplace", "原位翻译"), ("table", "提取表格"))
 
 
 # ---------------------------------------------------------------- selection
@@ -62,16 +63,25 @@ def qimage_bgra(img: QImage) -> np.ndarray:
 
 
 class LensOverlay(QWidget):
+    """冻结桌面的框选层。默认为 Lens 单次框选；实时页选区域时改提示与最小边长，
+    选完只读 physical 矩形，不触发任何 OCR。"""
+
     accepted = Signal(QRect, QRect)   # physical, logical
     cancelled = Signal()
 
-    def __init__(self) -> None:
+    DEFAULT_HINT = "拖拽框选 · 翻译 / 原位翻译 / 提取表格 · Esc 取消"
+
+    def __init__(self, hint: str | None = None, min_side: int = 12) -> None:
         super().__init__(None)
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint |
                             Qt.Tool)
         self.setCursor(Qt.CrossCursor)
         self._start: QPoint | None = None
         self._sel: QRect | None = None
+        self._hint = hint or self.DEFAULT_HINT
+        # 单次框选 12px 就够（OCR 自己会判空）；实时区域太小没有意义，
+        # 调用方可以抬到 24px，免得选出一条看不见的缝。
+        self._min_side = max(4, int(min_side))
 
         u = win32.user32
         self._vx = u.GetSystemMetrics(76)
@@ -110,7 +120,7 @@ class LensOverlay(QWidget):
         p = QPainter(self)
         p.drawPixmap(self.rect(), self._pm)
         p.fillRect(self.rect(), QColor(6, 8, 12, 125))
-        hint = "拖拽框选 · 翻译 / 提取表格 / 解释 β · Esc 取消"
+        hint = self._hint
         p.setPen(QColor(INK))
         f = p.font()
         f.setPixelSize(13)
@@ -159,7 +169,8 @@ class LensOverlay(QWidget):
     def mouseReleaseEvent(self, event):  # noqa: N802
         if event.button() != Qt.LeftButton or self._sel is None:
             return
-        self._finish(self._sel.width() >= 12 and self._sel.height() >= 12)
+        self._finish(self._sel.width() >= self._min_side
+                     and self._sel.height() >= self._min_side)
 
     def keyPressEvent(self, event):  # noqa: N802
         if event.key() == Qt.Key_Escape:
@@ -249,10 +260,6 @@ def rows_to_md(rows: list[list[str]]) -> str:
         if i == 0:
             lines.append("|" + "|".join([" --- "] * ncols) + "|")
     return "\n".join(lines)
-
-
-def _md_table_from_boxes(boxes: list[Box]) -> str:
-    return rows_to_md(grid_rows(boxes))
 
 
 def rows_to_tsv(rows: list[list[str]]) -> str:
@@ -364,8 +371,67 @@ def blocks_to_boxes(blocks: list[TextBlock]) -> list[Box]:
             for b in blocks]
 
 
+def inplace_items(arr: np.ndarray, blocks: list[TextBlock],
+                  outs: list[str]) -> list[OverlayItem]:
+    """原位翻译的绘制清单：每块一条，底衬/字色/贴片/字号都从选区底图采样。
+
+    译文为空或与原文相同的块跳过：引擎降级回填原文时，不必把同一句话
+    原位重写一遍，也不留盖了又画的痕迹。
+    """
+    h, w = arr.shape[:2]
+    items: list[OverlayItem] = []
+    for i, (blk, tgt) in enumerate(zip(blocks, outs)):
+        tgt = (tgt or "").strip()
+        if not tgt or tgt == blk.text.strip():
+            continue
+        x, y, bw, bh = blk.rect
+        x0, y0 = max(0, int(x)), max(0, int(y))
+        x1, y1 = min(w, int(x + bw)), min(h, int(y + bh))
+        if x1 - x0 < 2 or y1 - y0 < 2:
+            continue
+        rect = (x0, y0, x1 - x0, y1 - y0)
+        items.append(OverlayItem(
+            rid=i + 1,
+            rect=rect,
+            text=tgt,
+            fg=text_color(arr, rect),
+            bg=sample_bg_color(arr, rect),
+            rev=i + 1,
+            patch=bgra_to_qimage(edge_patch(arr, rect)),
+            src_px=src_px_of(blk),
+        ))
+    return items
+
+
+def paint_inplace(arr: np.ndarray, items: list[OverlayItem]) -> QImage:
+    """把绘制清单画到选区底图的副本上，返回译文图（GUI 线程调用）。
+
+    渲染直接复用实时覆盖层的 paint_items（替换式皮肤）：有横向插值贴片
+    就铺贴片，否则用采样底色的圆角底衬盖掉原文，再以采样字色写译文；
+    字号以原文字号为上限，放不下逐档缩小。
+    """
+    img = bgra_to_qimage(arr)
+    if img is None or not items:
+        return img
+    h, w = arr.shape[:2]
+    painter = QPainter(img)
+    painter.setRenderHint(QPainter.Antialiasing, True)
+    painter.setRenderHint(QPainter.TextAntialiasing, True)
+    painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
+    paint_items(painter, items, QRectF(0, 0, w, h))
+    painter.end()
+    return img
+
+
+def render_inplace(arr: np.ndarray, blocks: list[TextBlock],
+                   outs: list[str]) -> tuple[QImage, int]:
+    """建清单并画回底图，返回 (译文图, 实际替换块数)。离屏合成与单测入口。"""
+    items = inplace_items(arr, blocks, outs)
+    return paint_inplace(arr, items), len(items)
+
+
 def initial_channel(mode: str) -> str:
-    """快车道负责翻译，密车道负责表格；解释先读快车道，空则升级。"""
+    """快车道负责翻译与原位翻译，密车道负责表格。"""
     return "dense" if mode == "table" else "fast"
 
 
@@ -379,12 +445,11 @@ class LensPanel(QWidget):
     capture_end = Signal(bool)
     delivery = Signal(int, str, object)   # job, kind, payload
 
-    def __init__(self, service, engine_manager, get_target, cfg=None) -> None:
+    def __init__(self, service, engine_manager, get_target) -> None:
         super().__init__(None)
         self.service = service
         self.mgr = engine_manager
         self.get_target = get_target
-        self.cfg = cfg or {}
         self.setWindowFlags(Qt.Tool)
         self.setWindowTitle("transE · 框选翻译")
         self.resize(980, 700)
@@ -397,6 +462,7 @@ class LensPanel(QWidget):
         self._plain_text = ""
         self._layout_text = ""
         self._result_text = ""
+        self._result_image: QImage | None = None
         self._result_meta = ""
         self._ocr_line = ""
         self._tsv = ""
@@ -442,16 +508,15 @@ class LensPanel(QWidget):
         tools = QHBoxLayout()
         tools.setSpacing(8)
         self.btn_translate = QPushButton("翻译")
+        self.btn_inplace = QPushButton("原位翻译")
+        self.btn_inplace.setToolTip(
+            "把选区图片里的原文直接替换成译文并生成译文图，可复制图片或保存 PNG")
         self.btn_table = QPushButton("提取表格")
-        self.btn_explain = QPushButton("解释 β")
-        self.btn_explain.setToolTip(
-            "概念验证：需要先在「实时翻译 → 云端补充」配置 OpenAI 兼容端点；"
-            "不可用时只影响本模式")
         self.mode_group = QButtonGroup(self)
         self.mode_group.setExclusive(True)
         for i, (btn, mode) in enumerate(((self.btn_translate, "translate"),
-                                         (self.btn_table, "table"),
-                                         (self.btn_explain, "explain"))):
+                                         (self.btn_inplace, "inplace"),
+                                         (self.btn_table, "table"))):
             btn.setCheckable(True)
             btn.setObjectName("mode")
             btn.setCursor(Qt.PointingHandCursor)
@@ -477,7 +542,7 @@ class LensPanel(QWidget):
             b.setCheckable(True)
             b.setCursor(Qt.PointingHandCursor)
             self.tab_group.addButton(b, i)
-            b.clicked.connect(lambda _=False, k=i: self.stack.setCurrentIndex(k))
+            b.clicked.connect(lambda _=False, k=i: self.show_tab(k))
             tools.addWidget(b)
             self.tab_btns.append(b)
         self.tab_btns[0].setChecked(True)
@@ -488,6 +553,13 @@ class LensPanel(QWidget):
         self.btn_copy.setEnabled(False)
         self.btn_copy.clicked.connect(self.copy_result)
         tools.addWidget(self.btn_copy)
+        self.btn_save = QPushButton("保存图片…")
+        self.btn_save.setObjectName("ghost")
+        self.btn_save.setCursor(Qt.PointingHandCursor)
+        self.btn_save.setEnabled(False)
+        self.btn_save.setVisible(False)
+        self.btn_save.clicked.connect(self.save_image)
+        tools.addWidget(self.btn_save)
         self.btn_copy_csv = QPushButton("复制 CSV")
         self.btn_copy_csv.setObjectName("ghost")
         self.btn_copy_csv.setCursor(Qt.PointingHandCursor)
@@ -536,8 +608,12 @@ class LensPanel(QWidget):
         self.raw.setPlaceholderText("框选之后，这里是 OCR 认出来的原文。")
         self.result.setHtml(
             f"<span style='color:{INK_FAINT}'>框选之后，译文出现在这里。</span>")
+        self.result_img = QLabel()
+        self.result_img.setObjectName("resultImg")
+        self.result_img.setAlignment(Qt.AlignCenter)
         self.stack.addWidget(self.result)
         self.stack.addWidget(self.raw)
+        self.stack.addWidget(self.result_img)
         body.addWidget(self.stack, 2)
         root.addLayout(body, 1)
 
@@ -554,6 +630,9 @@ class LensPanel(QWidget):
                               font-size: 12px; }}
             QLabel#meta {{ color: {INK_FAINT}; font-size: 10px;
                            font-family: "{FONT_MONO}"; }}
+            QLabel#resultImg {{ background: {SLIP_2};
+                                border: 1px solid {SLIP_LINE};
+                                border-radius: {R4}px; }}
             QPushButton#mode {{ background: transparent; color: {INK_DIM};
                                 border: 1px solid {SLIP_LINE};
                                 border-radius: {R3}px; padding: 6px 14px; }}
@@ -774,6 +853,7 @@ class LensPanel(QWidget):
         self._plain_text = ""
         self._layout_text = ""
         self._result_text = ""
+        self._result_image = None
         self._tsv = ""
         self._csv = ""
         self._preview_size = (img.width(), img.height())
@@ -816,16 +896,24 @@ class LensPanel(QWidget):
 
     # ---------------------------------------------------------------- modes
     def show_tab(self, index: int) -> None:
-        """切到「结果 / OCR 原文」，顺带同步分段键的选中态。"""
+        """切到「结果 / OCR 原文」，顺带同步分段键的选中态。
+
+        原位翻译的「结果」是译文图（堆栈第 3 页）；其余模式仍是文本结果。
+        """
         index = 0 if index <= 0 else 1
-        self.stack.setCurrentIndex(index)
         self.tab_btns[index].setChecked(True)
+        if (index == 0 and self._mode == "inplace"
+                and self._result_image is not None):
+            self.stack.setCurrentIndex(2)
+            self._show_result_image()
+        else:
+            self.stack.setCurrentIndex(index)
 
     def run_mode(self, mode: str, _arr=None) -> None:
         self._mode = mode
         for btn, m in ((self.btn_translate, "translate"),
-                       (self.btn_table, "table"),
-                       (self.btn_explain, "explain")):
+                       (self.btn_inplace, "inplace"),
+                       (self.btn_table, "table")):
             btn.setChecked(m == mode)
         arr = _arr if _arr is not None else self._arr
         if arr is None:
@@ -835,25 +923,29 @@ class LensPanel(QWidget):
         self._job += 1
         job = self._job
         self._result_text = ""
+        self._result_image = None
+        self.result_img.clear()
         self._result_meta = ""
         self._tsv = ""
         self._csv = ""
+        if self.stack.currentIndex() == 2:
+            self.stack.setCurrentIndex(0)
         self._sync_copy_buttons()
         if initial_channel(mode) == "dense":
             self._set_status("RapidOCR 精读中…")
             self._set_result_loading("密车道 RapidOCR 精读 + 确定性网格重建…")
             self.show_tab(0)
-        elif mode == "translate":
+        elif mode == "inplace":
+            self._set_status("原位翻译中…")
+            self._set_result_loading("识别选区，并把译文画回原图…")
+            self.show_tab(0)
+        else:
             self._set_status("翻译中…")
             self._set_result_loading("识别选区并翻译…")
-        else:
-            self._set_status("解释 β 处理中…")
-            self._set_result_loading("读取选区文本…")
-            self.show_tab(0)
         buf = arr.copy()
         if not self._claim(job, buf, mode):
             # 同一模式已经在跑：不再叠第二条线程（每份 arr.copy() 都是整屏图，
-            # 同时跑全屏 OCR + LLM 会把 CPU 和内存叠起来）。这一份已记为
+            # 同时跑全屏 OCR + 翻译/网格重建会把 CPU 和内存叠起来）。这一份已记为
             # pending，等它跑完由 _work 的 finally 接力。
             return
         self._start_work(job, buf, mode)
@@ -911,8 +1003,8 @@ class LensPanel(QWidget):
         try:
             if mode == "table":
                 self._work_table(job, arr)
-            elif mode == "explain":
-                self._work_explain(job, arr)
+            elif mode == "inplace":
+                self._work_inplace(job, arr)
             else:
                 self._work_translate(job, arr)
         except Exception as exc:
@@ -983,9 +1075,9 @@ class LensPanel(QWidget):
                 "text": "选区里没有可翻译的文字。纯图标/照片请换个区域或框小一点。"})
             return
         t0 = time.perf_counter()
-        out = self.service.translate(src_lines, target)
+        out, info = translate_with_stats(self.service, src_lines, target)
         wall = (time.perf_counter() - t0) * 1000
-        engine = (getattr(self.service, "last_engine", "") or "-").replace(
+        engine = str(info.get("engine", "") or "-").replace(
             "local:", "").replace("glossary+", "词表+")
         if engine == "cache":
             engine = "缓存"
@@ -1028,89 +1120,67 @@ class LensPanel(QWidget):
             "meta": meta,
         })
 
-    def _work_explain(self, job: int, arr) -> None:
+    def _work_inplace(self, job: int, arr) -> None:
+        """原位翻译：OCR → 逐块翻译 → 生成绘制清单，交 GUI 线程画回底图。"""
         target = self.get_target() or "zh"
         lines, fast_ms, fast_err = self._read_fast(arr)
         blocks = blocks_from_ocr(lines)
         refined = refine_blocks(blocks, target) if blocks else []
         channel = "fast"
         ocr_ms = fast_ms
-        if not refined:
+        plain = "\n".join(line.text for line in lines).strip()
+        if fast_lane_empty(lines, plain) or not refined:
             dense_blocks, dense_ms = self._dense(arr)
             refined = refine_blocks(dense_blocks, target)
             channel = "dense"
             ocr_ms = dense_ms
-        text = "\n".join(b.text for b in refined).strip()
-        if not text:
-            text = "\n".join(line.text for line in lines).strip()
+        blocks_used = [b for b in refined if b.text.strip()]
+        src_lines = [b.text for b in blocks_used]
+        layout = _visual_rows(lines).strip() or plain
         self.delivery.emit(job, "raw", {
-            "plain": "\n".join(line.text for line in lines).strip(),
-            "layout": _visual_rows(lines).strip(),
+            "plain": plain, "layout": layout,
             "ocr": self._ocr_meta(channel, ocr_ms, len(lines), fast_err),
         })
-        if not text:
+        if not src_lines:
             self.delivery.emit(job, "error", {
-                "text": "选区里没有可解释的文字。"})
+                "text": "选区里没有可替换的文字。纯图标/照片请换个区域或框小一点。"})
             return
-        endpoint = self._llm_endpoint()
-        if endpoint is None:
-            self.delivery.emit(job, "error", {
-                "text": "解释为 beta，需要可用的 OpenAI 兼容端点："
-                        "「实时翻译 → 勾选云端兜底 → 配置…」填好 Base URL / "
-                        "Key / 模型后再试。翻译与表格提取不受影响。"})
-            return
-        user = ("只根据下面的 OCR 文本回答：这块内容包含什么结构（表格/段落/"
-                "列表）、有哪些关键字段与数字、数值之间有没有明显的合计或"
-                "大小关系。不要猜测业务含义或年份，不要编造文本中没有的信息。"
-                "\n\n" + text[:5000])
-        try:
-            body, ms = self._llm_chat(endpoint, LLM_SYSTEM, user, 360)
-        except Exception as exc:
-            self.delivery.emit(job, "error", {
-                "text": f"解释 beta 调用失败（翻译/表格不受影响）："
-                        f"{type(exc).__name__}: {exc}"})
-            return
-        self.delivery.emit(job, "explain", {
-            "text": body or "（模型没有返回内容）",
-            "meta": f"{channel} {ocr_ms:.0f} ms · LLM {ms:.0f} ms · beta",
-        })
-
-    # ---------------------------------------------------------------- llm
-    def _llm_endpoint(self):
-        cfg = self.cfg or {}
-        if not cfg.get("llm_enabled"):
-            return None
-        base = (cfg.get("base_url") or "").strip().rstrip("/")
-        key = (cfg.get("api_key") or "").strip()
-        model = (cfg.get("model") or "").strip()
-        if not (base and key and model):
-            return None
-        return base, key, model
-
-    @staticmethod
-    def _llm_chat(endpoint, system: str, user: str,
-                  max_tokens: int = 360) -> tuple[str, float]:
-        base, key, model = endpoint
-        body = {
-            "model": model,
-            "temperature": 0.2,
-            "max_tokens": max_tokens,
-            "messages": [{"role": "system", "content": system},
-                         {"role": "user", "content": user}],
-        }
-        req = urllib.request.Request(
-            base + "/chat/completions",
-            data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
-            headers={"Content-Type": "application/json",
-                     "Authorization": f"Bearer {key}"},
-            method="POST",
-        )
+        out: list[str] = []
+        info: dict = {}
         t0 = time.perf_counter()
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        text = (data.get("choices") or [{}])[0].get("message", {}).get(
-            "content", "").strip()
-        return text, (time.perf_counter() - t0) * 1000
+        # 分小批送翻译：整页截图可能有上百块，一次塞给引擎又慢又容易超时
+        for start in range(0, len(src_lines), 48):
+            part, info = translate_with_stats(
+                self.service, src_lines[start:start + 48], target)
+            out.extend(part)
+        wall = (time.perf_counter() - t0) * 1000
+        if len(out) != len(src_lines):
+            self.delivery.emit(job, "error", {
+                "text": f"翻译结果数量不符（{len(out)} != {len(src_lines)}），"
+                        "未生成译文图。"})
+            return
+        items = inplace_items(arr, blocks_used, out)
+        if not items:
+            self.delivery.emit(job, "error", {
+                "text": "没有可替换的译文：文字可能已是目标语言，"
+                        "或翻译引擎尚未就绪。"})
+            return
+        engine = str(info.get("engine", "") or "-").replace(
+            "local:", "").replace("glossary+", "词表+")
+        if engine == "cache":
+            engine = "缓存"
+        meta = (f"{channel} {ocr_ms:.0f} ms · {len(items)}/{len(src_lines)} 块 · "
+                f"{engine} {wall:.0f} ms")
+        self.delivery.emit(job, "inplace", {
+            "arr": arr,
+            "items": items,
+            "source": "\n".join(src_lines),
+            "output": "\n".join(out),
+            "meta": meta,
+            "channel": channel,
+            "drawn": len(items),
+            "total": len(src_lines),
+        })
 
     # ---------------------------------------------------------------- deliver
     @staticmethod
@@ -1169,15 +1239,21 @@ class LensPanel(QWidget):
             self._sync_copy_buttons()
             self._refresh_meta()
             return
-        if kind == "explain":
-            self._result_text = data["text"]
-            self.result.setHtml(
-                f"<div style='color:{INK};font-size:14px;line-height:160%'>"
-                f"{html.escape(data['text']).replace(chr(10), '<br>')}</div>")
-            self._result_meta = data.get("meta", "")
-            self.status.setText("解释完成 · beta")
+        if kind == "inplace":
+            self._result_image = paint_inplace(data["arr"], data["items"])
+            self._result_text = data.get("output", "")
+            self._result_meta = data["meta"]
+            self.status.setText(
+                f"原位翻译完成 · {data['channel']} 车道 · "
+                f"{data['drawn']}/{data['total']} 块已替换")
             self._sync_copy_buttons()
             self._refresh_meta()
+            idx = self.stack.currentIndex()
+            if idx == 0:
+                self.show_tab(0)          # 结果页切到译文图
+            elif idx == 2:
+                self._show_result_image()
+            return
 
     def _fail_panel(self, msg: str) -> None:
         self._set_status("失败")
@@ -1195,14 +1271,20 @@ class LensPanel(QWidget):
 
     def _sync_copy_buttons(self) -> None:
         table = self._mode == "table" and bool(self._tsv)
+        inplace = self._mode == "inplace"
         if table:
             label = "复制 TSV"
-        elif self._mode == "explain":
-            label = "复制解释"
+        elif inplace:
+            label = "复制图片"
         else:
             label = "复制译文"
+        has_image = (self._result_image is not None
+                     and not self._result_image.isNull())
         self.btn_copy.setText(label)
-        self.btn_copy.setEnabled(bool(self._result_text) or bool(self._tsv))
+        self.btn_copy.setEnabled(
+            (has_image if inplace else bool(self._result_text)) or bool(self._tsv))
+        self.btn_save.setVisible(inplace)
+        self.btn_save.setEnabled(has_image)
         self.btn_copy_csv.setVisible(table)
         self.btn_copy_csv.setEnabled(bool(self._csv))
         self.btn_copy_src.setEnabled(bool(self._plain_text))
@@ -1214,13 +1296,43 @@ class LensPanel(QWidget):
         QTimer.singleShot(1100, btn, lambda: btn.setText(back))
 
     def copy_result(self) -> None:
+        if self._mode == "inplace":
+            img = self._result_image
+            if img is None or img.isNull():
+                return
+            QGuiApplication.clipboard().setImage(img)
+            self._toast(self.btn_copy, "已复制", "复制图片")
+            return
         body = self._tsv if self._mode == "table" and self._tsv else self._result_text
         if not body:
             return
         QGuiApplication.clipboard().setText(body)
-        back = "复制 TSV" if self._mode == "table" else (
-            "复制解释" if self._mode == "explain" else "复制译文")
+        back = "复制 TSV" if self._mode == "table" else "复制译文"
         self._toast(self.btn_copy, "已复制", back)
+
+    def save_image(self) -> None:
+        img = self._result_image
+        if img is None or img.isNull():
+            return
+        out_dir = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "data", "translated")
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+        except OSError:
+            pass
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        start = os.path.join(out_dir, f"transE_译文_{stamp}.png")
+        path, _ = QFileDialog.getSaveFileName(
+            self, "保存译文图", start, "PNG 图片 (*.png)")
+        if not path:
+            return
+        if not path.lower().endswith(".png"):
+            path += ".png"
+        if img.save(path, "PNG"):
+            self._set_status(f"已保存 · {os.path.basename(path)}")
+        else:
+            self._set_status("保存失败：无法写入该路径")
 
     def copy_csv(self) -> None:
         if not self._csv:
@@ -1236,6 +1348,32 @@ class LensPanel(QWidget):
         self._toast(self.btn_copy_src, "已复制", "复制原文")
 
     # ---------------------------------------------------------------- lifecycle
+    def _show_result_image(self) -> None:
+        """译文图按结果区大小等比缩放显示；小图保持原尺寸，不放大。"""
+        img = self._result_image
+        if img is None or img.isNull():
+            self.result_img.clear()
+            return
+        box_w = max(120, self.stack.width() - 36)
+        box_h = max(120, self.stack.height() - 36)
+        if img.width() > box_w or img.height() > box_h:
+            pm = QPixmap.fromImage(img).scaled(
+                box_w, box_h, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        else:
+            pm = QPixmap.fromImage(img)
+        self.result_img.setPixmap(pm)
+
+    def resizeEvent(self, event):  # noqa: N802
+        super().resizeEvent(event)
+        stack = getattr(self, "stack", None)
+        if stack is not None and stack.currentIndex() == 2:
+            self._show_result_image()
+        # 预览图按预览卡当前大小等比缩放：_on_selected 里首次缩放时面板还没 show，
+        # 量到的是没布局前的旧宽度，窗口真正显示/变大后不重算就会把图裁掉两边。
+        prev = getattr(self, "preview", None)
+        if prev is not None and self.image is not None and not self.image.isNull():
+            self.preview.setPixmap(self._scaled_preview())
+
     def closeEvent(self, event):  # noqa: N802
         if self._quitting:
             event.accept()

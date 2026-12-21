@@ -8,6 +8,7 @@ from __future__ import annotations
 import queue
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 
 import numpy as np
@@ -29,8 +30,7 @@ from .win32 import ScreenCapturer, get_window_rect
 class _FrameJob:
     rects: list[Rect]
     frame: np.ndarray
-    seq: int
-    epoch: int = 0   # 运动补偿代数：滚动平移后旧帧任务作废
+    epoch: int = 0   # 运动补偿/换代代数：滚动或重启后旧帧任务作废
 
 
 @dataclass
@@ -77,29 +77,49 @@ class Pipeline(QObject):
         self._tx_q: queue.Queue = queue.Queue(maxsize=128)
         self._running = threading.Event()
         self._paused = threading.Event()
+        self._trigger_mode = False
+        self._trigger_evt = threading.Event()   # 按键触发：收到一次触发才抓一帧
         self._threads: list[threading.Thread] = []
 
         self._hwnd: int | None = None
+        self._region: tuple[int, int, int, int] | None = None
+        self._pending_region: tuple[int, int, int, int] | None = None
+        self._region_lock = threading.Lock()
         self._dpr = 1.0
-        self._seq = 0
         self._session = 0           # 每轮 start 递增：没退干净的旧线程据此退出
         self._frame_count = 0
         self._ocr_count = 0
+        self._frame_stamps: deque[float] = deque(maxlen=240)
         self._t_start = 0.0
         self._last_geom: tuple[int, int, int, int] | None = None
         self._stats_lock = threading.Lock()
 
     # ---------------- 控制 ----------------
-    def start(self, hwnd: int, dpr: float = 1.0) -> None:
+    def start(self, hwnd: int | None = None, dpr: float = 1.0,
+              region: tuple[int, int, int, int] | None = None,
+              trigger_mode: bool = False) -> None:
+        """启动三环。
+
+        region 是屏幕物理像素矩形：给了它就不再跟窗口走，抓取固定的一块屏幕。
+        两种模式共用同一套差分/区域/覆盖坐标，只是抓帧来源不同。
+        trigger_mode=True 时捕获线程不轮询画面，等待 trigger_once() 才抓一帧
+        并整帧重读（不做差分，不做滚动补偿）。
+        """
         if self._running.is_set():
             return
         self._hwnd = hwnd
+        self._region = tuple(int(v) for v in region) if region else None
         self._dpr = dpr
+        self._trigger_mode = bool(trigger_mode)
+        self._trigger_evt.clear()
+        self._last_geom = None
         self._running.set()
         self._paused.clear()
         self._t_start = time.perf_counter()
         self._frame_count = 0
         self._ocr_count = 0
+        with self._stats_lock:
+            self._frame_stamps.clear()
         self.differ.reset()
         self.motion.reset()
         self._scrolling = False
@@ -132,12 +152,18 @@ class Pipeline(QObject):
 
     def stop(self) -> None:
         self._running.clear()
+        self._trigger_evt.set()
         for t in self._threads:
             t.join(timeout=1.5)
         # 没退干净的线程留着，下次 stop 还能再 join。抓屏器归捕获线程所有：
         # 它可能正卡在 PrintWindow 里，这时候删 DIB 就是 use-after-free。
         self._threads = [t for t in self._threads if t.is_alive()]
         self.status.emit("已停止")
+
+    def trigger_once(self) -> None:
+        """按键触发模式：请求读取并翻译当前画面一次。"""
+        if self._running.is_set() and self._trigger_mode:
+            self._trigger_evt.set()
 
     def set_paused(self, flag: bool) -> None:
         if flag:
@@ -162,6 +188,33 @@ class Pipeline(QObject):
         if dpr > 0:
             self._dpr = dpr
 
+    def set_region(self, region: tuple[int, int, int, int] | None) -> None:
+        """运行中换区域：捕获线程下一帧生效，三条线程都不重启。
+
+        只用于「区域 → 区域」。区域 ↔ 窗口换模式走 stop/start：窗口模式要
+        hwnd，而区域模式下 start() 收到的 hwnd 本来就是 None。
+        """
+        new = tuple(int(v) for v in region) if region else None
+        with self._region_lock:
+            self._pending_region = new
+
+    def _apply_pending_region(self) -> bool:
+        """捕获线程调用：坐标原点变了，旧译文和旧差分基线全部作废。"""
+        with self._region_lock:
+            new = self._pending_region
+            self._pending_region = None
+        if new is None or new == self._region:
+            return False
+        self._region = new
+        self._epoch += 1          # 队列里在途的 OCR 任务按旧原点算，直接作废
+        self.differ.reset()       # 分块差分基线绑在旧尺寸上
+        self.motion.reset()
+        self._scrolling = False
+        self._last_geom = None    # 逼出一次 geometry_changed，覆盖层跟着挪
+        self.store.clear()
+        self.items_ready.emit([])  # 不清屏的话旧译文会挂在新区域上
+        return True
+
     def set_primary(self, primary) -> None:
         self.service.primary = primary
 
@@ -181,27 +234,48 @@ class Pipeline(QObject):
         cap: ScreenCapturer | None = None
         try:
             while self._running.is_set() and session == self._session:
-                t0 = time.perf_counter()
                 try:
+                    if self._trigger_mode:
+                        # 按键触发：不轮询画面，静默等待下一次触发（每 0.1s 看一眼退出信号）
+                        if not self._trigger_evt.wait(0.1):
+                            continue
+                        self._trigger_evt.clear()
+                        if not self._running.is_set() or session != self._session:
+                            break
+                    t0 = time.perf_counter()
+                    self._apply_pending_region()
                     if self._paused.is_set():
                         time.sleep(0.05)
                         continue
-                    if self._hwnd is None:
-                        time.sleep(0.1)
-                        continue
-                    rect = get_window_rect(self._hwnd)
-                    if not rect:
-                        time.sleep(0.2)
-                        continue
+                    if self._region is not None:
+                        # 区域固定钉在屏幕上：不读窗口几何，被别的窗口挡住也照抓
+                        # （挡住的像素就是用户此刻看到的东西）。
+                        rect = self._region
+                    else:
+                        if self._hwnd is None:
+                            time.sleep(0.1)
+                            continue
+                        rect = get_window_rect(self._hwnd)
+                        if not rect:
+                            time.sleep(0.2)
+                            continue
                     x, y, w, h = rect
-                    if w < 64 or h < 64:
+                    # 区域常常是一条字幕带（高 40–60px），64px 的下限会把它挡在
+                    # 门外；窗口模式保留 64px，挡掉刚创建/正在关闭的空壳窗口。
+                    min_side = 16 if self._region is not None else 64
+                    if w < min_side or h < min_side:
                         time.sleep(0.2)
                         continue
 
                     if cap is None or (cap.width, cap.height) != (w, h):
                         if cap is not None:
                             cap.close()
-                        cap = ScreenCapturer(w, h, hwnd=self._hwnd)
+                        cap = ScreenCapturer(
+                            w, h,
+                            hwnd=None if self._region is not None else self._hwnd)
+                        # 尺寸变了：队列里在途 OCR 任务带的是旧尺寸帧上的
+                        # 坐标，写回新 store 会画出幽灵区域，递增 epoch 作废。
+                        self._epoch += 1
                         self.differ.reset()
                         self.motion.reset()
                         self._scrolling = False
@@ -214,6 +288,25 @@ class Pipeline(QObject):
                     frame = cap.grab(x, y)
                     with self._stats_lock:
                         self._frame_count += 1
+                        self._frame_stamps.append(time.perf_counter())
+
+                    if self._trigger_mode:
+                        # 每次触发都整帧重新读取：递增 epoch 作废旧任务、丢掉上一轮
+                        # 残留队列与译文，不做差分复用，也不走滚动运动补偿。
+                        self._epoch += 1
+                        self._scrolling = False
+                        self._last_motion = 0.0
+                        self.differ.reset()
+                        self.motion.reset()
+                        self.store.clear()
+                        for q in (self._ocr_q, self._tx_q):
+                            while True:
+                                try:
+                                    q.get_nowait()
+                                except queue.Empty:
+                                    break
+                        self._enqueue_frame(_FrameJob([(0, 0, w, h)], frame, self._epoch))
+                        continue
 
                     # —— 滚动运动补偿 ——
                     # 检测到整帧位移：区域随内容平移并立即上屏（译文跟着滚），
@@ -246,8 +339,7 @@ class Pipeline(QObject):
 
                     rois = self.differ.compute(frame)
                     if rois:
-                        self._enqueue_frame(_FrameJob(rois, frame, self._seq, self._epoch))
-                        self._seq += 1
+                        self._enqueue_frame(_FrameJob(rois, frame, self._epoch))
 
                     dt = time.perf_counter() - t0
                     time.sleep(max(0.0, interval - dt))
@@ -317,6 +409,12 @@ class Pipeline(QObject):
                 continue   # 滚动前的旧帧：区域已平移，坐标作废
             try:
                 for rect in job.rects:
+                    # 每块 OCR 前先看代号：stop/start 或窗口缩放会换 session/epoch，
+                    # 旧帧的坐标已经作废，不能再往新一轮的 store 里写。
+                    if session != self._session or job.epoch != self._epoch:
+                        break
+                    if not self._running.is_set():
+                        break
                     # 脏区可能只切到半行/半段。若直接拿它去 OCR，识别出的子块
                     # 会顶掉整行区域，而行里落在脏区外的部分就没人盖了（原文露出）。
                     # 先把脏区扩到"与它相交的已有区域"的完整范围，保证整行重识别。
@@ -324,6 +422,12 @@ class Pipeline(QObject):
                     x, y, w, h = rect
                     crop = job.frame[y:y + h, x:x + w, :3]
                     blocks = engine.run(np.ascontiguousarray(crop), offset=(x, y))
+                    # engine.run 耗时可达数百毫秒：期间 stop/start、窗口缩放、
+                    # 区域切换都会换代。代号不匹配就丢弃结果，绝不写进新 store。
+                    if session != self._session or job.epoch != self._epoch:
+                        break
+                    if not self._running.is_set():
+                        break
                     blocks = group_lines(blocks)
                     blocks = merge_paragraphs(blocks)
                     blocks = [b for b in blocks
@@ -345,7 +449,8 @@ class Pipeline(QObject):
                 # 每轮 OCR 后同步一次上屏：carry/停稳吸附/清理只改几何不产生
                 # 待翻译时，翻译环不会触发 emit，覆盖层会停在旧坐标。
                 # set_items 内部按差异判脏，无变化时是空操作。
-                self._emit_items()
+                if session == self._session and self._running.is_set():
+                    self._emit_items()
             except Exception as exc:
                 get_logger("pipeline.ocr").warning("OCR 异常", exc_info=True)
                 self.warn.emit(f"OCR 异常：{exc}")
@@ -410,6 +515,7 @@ class Pipeline(QObject):
                 rev=r.rev,
                 patch=bgra_to_qimage(r.patch),
                 src_px=r.src_px,
+                style_rev=r.style_rev,
             ))
         self.items_ready.emit(items)
 
@@ -418,12 +524,19 @@ class Pipeline(QObject):
         session = self._session
         while self._running.is_set() and session == self._session:
             time.sleep(0.5)
+            now = time.perf_counter()
             with self._stats_lock:
-                frames = self._frame_count
                 ocr_calls = self._ocr_count
-            elapsed = max(1e-6, time.perf_counter() - self._t_start) if self._t_start else 1.0
+                stamps = [t for t in self._frame_stamps if now - t <= 1.0]
+            # 最近 1 秒的瞬时帧率：以前用"累计帧数/累计时长"，跑久后
+            # 画面变化/暂停对读数几乎没有影响，数字永远停在旧均值上。
+            if len(stamps) >= 2:
+                span = max(0.25, min(1.0, now - stamps[0]))
+                fps = len(stamps) / span
+            else:
+                fps = 0.0
             self.stats_ready.emit({
-                "fps": round(frames / elapsed, 1),
+                "fps": round(fps, 1),
                 "diff_ms": round(self.differ.last_cost_ms, 2),
                 "ocr_calls": ocr_calls,
                 "regions": len(self.store),
@@ -431,5 +544,4 @@ class Pipeline(QObject):
                 "tx_ms": round(self.service.last_ms, 1),
                 "engine": self.service.last_engine,
                 "queue": self._ocr_q.qsize(),
-                "dirty": 0,
             })

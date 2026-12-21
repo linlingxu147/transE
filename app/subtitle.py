@@ -42,6 +42,7 @@ class SubtitleBar(QWidget):
         self._note = ""
         self._listening = False
         self._protected = False
+        self._partial = False      # True = 流式预览（原文灰字，尚无译文）
 
         self._f_src = QFont("Microsoft YaHei UI")
         self._f_src.setPixelSize(11)
@@ -65,8 +66,32 @@ class SubtitleBar(QWidget):
         self._src = (src or "").strip()
         self._tgt = (tgt or "").strip()
         self._note = note or ""
+        self._partial = False
         self._relayout()
         self.show_bar()
+
+    def set_partial(self, src: str, note: str = "") -> None:
+        """流式预览：当前听到的原文先以弱化灰字上屏，译文等收句定稿再补。
+
+        只替换原文行和提示，不动上一条已成句的译文；空文本忽略。
+        """
+        t = (src or "").strip()
+        if not t:
+            return
+        self._src = t
+        self._tgt = ""
+        self._note = note or ""
+        self._partial = True
+        self._relayout()
+        self.show_bar()
+
+    def clear_partial(self) -> None:
+        if self._partial:
+            self._src = ""
+            self._note = ""
+            self._partial = False
+            self._relayout()
+            self.update()
 
     def show_bar(self) -> None:
         self._relayout()
@@ -77,6 +102,7 @@ class SubtitleBar(QWidget):
     def clear(self) -> None:
         self._src = self._tgt = self._note = ""
         self._listening = False
+        self._partial = False
         self.hide()
 
     # ---------------- 几何 ----------------
@@ -138,7 +164,8 @@ class SubtitleBar(QWidget):
         y = PAD_Y
         if self._src:
             p.setFont(self._f_src)
-            p.setPen(QColor(INK_DIM))
+            # 流式预览用更淡的灰：让用户一眼看出「还在识别，可能会变」
+            p.setPen(QColor(INK_FAINT if self._partial else INK_DIM))
             h = self._wrap_h(self._f_src, self._src, w)
             p.drawText(QRectF(x, y, w, h), int(Qt.AlignLeft | Qt.TextWordWrap), self._src)
             y += h + GAP

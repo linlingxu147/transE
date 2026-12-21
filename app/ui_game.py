@@ -15,13 +15,14 @@ from pathlib import Path
 from PySide6.QtCore import QThread, Qt, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
-    QComboBox, QFileDialog, QHBoxLayout, QHeaderView, QLineEdit, QMessageBox,
+    QFileDialog, QHBoxLayout, QHeaderView, QLineEdit, QMessageBox,
     QPlainTextEdit, QProgressBar, QPushButton, QSizePolicy, QSplitter,
     QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from .ui_kit import (ACCENT, ACCENT_HI, CANVAS, INK, INK_DIM, INK_FAINT, LINE,
-                     LINE_SOFT, WORLD, Section, eyebrow, hairline, label, vspace)
+                     LINE_SOFT, WORLD, ComboBox, Section, eyebrow, hairline,
+                     label, vspace)
 
 ROOT = Path(__file__).resolve().parent.parent
 LANG_NAMES = {"en": "英文", "ja": "日文", "ko": "韩文", "zh": "中文",
@@ -147,18 +148,18 @@ class GamePage(QWidget):
         bar = QHBoxLayout()
         bar.setSpacing(8)
         bar.addWidget(label("源", "meta"))
-        self.src_combo = QComboBox()
+        self.src_combo = ComboBox()
         for code, name in LANG_NAMES.items():
             self.src_combo.addItem(name, code)
         bar.addWidget(self.src_combo)
         bar.addWidget(label("→", "meta"))
-        self.dst_combo = QComboBox()
+        self.dst_combo = ComboBox()
         for code, name in LANG_NAMES.items():
             self.dst_combo.addItem(name, code)
         self.dst_combo.setCurrentIndex(self.dst_combo.findData("zh"))
         bar.addWidget(self.dst_combo)
         bar.addSpacing(8)
-        self.backend = QComboBox()
+        self.backend = ComboBox()
         for code, name in (("stub", "演练（不加载模型）"), ("local", "本地模型"),
                            ("openai", "云端接口")):
             self.backend.addItem(name, code)
@@ -330,6 +331,11 @@ class GamePage(QWidget):
         self.worker.log.connect(self._log)
         self.worker.done.connect(lambda r: self._finish(title, r))
         self.worker.fail.connect(lambda e: self._fail(title, e))
+        # 工序在 GameWorker 子线程里调 project._log → sink(msg)；sink 必须走
+        # worker.log.emit 经 Qt 队列投递回 GUI 线程，绝不能直接绑 _log 这个
+        # 会操作 QPlainTextEdit 的绑定方法（跨线程碰控件是未定义行为）。
+        if self.proj is not None:
+            self.proj.sink = self.worker.log.emit
         self.worker.start()
 
     def _finish(self, title: str, result) -> None:
@@ -385,7 +391,6 @@ class GamePage(QWidget):
 
     def _run_font_fix(self, mode: str) -> None:
         p = self.proj
-        p.sink = self._log
 
         def job():
             from tools.gametrans.fonts import fix_css, replace_font, scan, used_chars
@@ -412,7 +417,6 @@ class GamePage(QWidget):
         p = self._project()
         if not p:
             return
-        p.sink = self._log
         self.engine_chip.setText("工程 · " + p.work.name)
 
         def job():
@@ -424,7 +428,6 @@ class GamePage(QWidget):
         p = self._project()
         if not p:
             return
-        p.sink = self._log
         backend = self.backend.currentData()
         src = self.src_combo.currentData() or "en"
         dst = self.dst_combo.currentData() or "zh"
@@ -454,7 +457,6 @@ class GamePage(QWidget):
         p = self._project()
         if not p:
             return
-        p.sink = self._log
 
         def job():
             return p.validate()
@@ -464,7 +466,6 @@ class GamePage(QWidget):
         p = self._project()
         if not p:
             return
-        p.sink = self._log
 
         def job():
             from tools.gametrans.fonts import analyze, report_md
@@ -479,7 +480,6 @@ class GamePage(QWidget):
         p = self._project()
         if not p:
             return
-        p.sink = self._log
 
         def job():
             zip_path = p.build()
@@ -490,7 +490,6 @@ class GamePage(QWidget):
         p = self._project()
         if not p:
             return
-        p.sink = self._log
         zips = sorted(p.work.glob("patch-*.zip"))
         if not zips:
             QMessageBox.information(self, "没有补丁", "先点「打包」生成补丁包。")
@@ -512,7 +511,6 @@ class GamePage(QWidget):
         p = self._project()
         if not p:
             return
-        p.sink = self._log
         if QMessageBox.question(self, "还原", "用备份覆盖回游戏文件？") != QMessageBox.Yes:
             return
 

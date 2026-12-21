@@ -79,13 +79,21 @@ user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BO
 user32.IsIconic.argtypes = [wintypes.HWND]
 user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
 user32.OpenClipboard.argtypes = [wintypes.HWND]
+user32.OpenClipboard.restype = wintypes.BOOL
 user32.SetClipboardData.argtypes = [wintypes.UINT, wintypes.HANDLE]
 user32.SetClipboardData.restype = wintypes.HANDLE
+user32.GetClipboardData.argtypes = [wintypes.UINT]
+user32.GetClipboardData.restype = wintypes.HANDLE
+user32.IsClipboardFormatAvailable.argtypes = [wintypes.UINT]
+user32.IsClipboardFormatAvailable.restype = wintypes.BOOL
+user32.EmptyClipboard.restype = wintypes.BOOL
 kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
 kernel32.GlobalAlloc.restype = wintypes.HANDLE
 kernel32.GlobalLock.argtypes = [wintypes.HANDLE]
 kernel32.GlobalLock.restype = ctypes.c_void_p
 kernel32.GlobalUnlock.argtypes = [wintypes.HANDLE]
+kernel32.GlobalFree.argtypes = [wintypes.HANDLE]
+kernel32.GlobalFree.restype = wintypes.HANDLE
 
 
 def _send(*inputs: INPUT) -> bool:
@@ -171,6 +179,33 @@ def type_text(text: str, delay: float = 0.004, enter: bool = False) -> bool:
     return ok
 
 
+def _read_clipboard_text() -> str | None:
+    """读当前剪贴板文本；不是纯文本（文件/图片等）或打不开返回 None。
+
+    用 CF_UNICODETEXT 只能无损还原文本，非文本内容无法复制回来，调用方
+    据此决定是否恢复。
+    """
+    if not user32.IsClipboardFormatAvailable(CF_UNICODETEXT):
+        return None
+    if not user32.OpenClipboard(None):
+        return None
+    try:
+        handle = user32.GetClipboardData(CF_UNICODETEXT)
+        if not handle:
+            return None
+        ptr = kernel32.GlobalLock(handle)
+        if not ptr:
+            return None
+        try:
+            return ctypes.wstring_at(ptr)
+        finally:
+            kernel32.GlobalUnlock(handle)
+    except Exception:
+        return None
+    finally:
+        user32.CloseClipboard()
+
+
 def _set_clipboard(text: str) -> bool:
     if not user32.OpenClipboard(None):
         return False
@@ -195,16 +230,29 @@ def _set_clipboard(text: str) -> bool:
 
 
 def paste_text(text: str, enter: bool = False, settle: float = 0.08) -> bool:
+    # 写剪贴板前先记下用户原来复制的文本：粘贴通道用完要放回去，
+    # 不能每说一句译文就把用户剪贴板永久覆盖掉。
+    previous = _read_clipboard_text()
     if not _set_clipboard(text):
+        if previous:
+            _set_clipboard(previous)     # 失败也尽量还原原剪贴板
         return False
-    time.sleep(settle)          # 剪贴板是异步消费的，紧接着发键会粘出空
-    ok = _send(_key_event(VK_CONTROL, 0, 0),
-               _key_event(VK_V, 0, 0),
-               _key_event(VK_V, 0, KEYEVENTF_KEYUP),
-               _key_event(VK_CONTROL, 0, KEYEVENTF_KEYUP))
-    if enter:
-        time.sleep(0.03)
-        ok = _send_vk(VK_RETURN) and ok
+    ok = False
+    try:
+        time.sleep(settle)          # 剪贴板是异步消费的，紧接着发键会粘出空
+        ok = _send(_key_event(VK_CONTROL, 0, 0),
+                   _key_event(VK_V, 0, 0),
+                   _key_event(VK_V, 0, KEYEVENTF_KEYUP),
+                   _key_event(VK_CONTROL, 0, KEYEVENTF_KEYUP))
+        if enter:
+            time.sleep(0.03)
+            ok = _send_vk(VK_RETURN) and ok
+    finally:
+        # 等目标窗口把 Ctrl+V 消费完再还原。原内容不是文本时（None）
+        # 无法无损还原，保持现状，不伪造一份空文本盖掉文件/图片。
+        if previous is not None:
+            time.sleep(0.05)
+            _set_clipboard(previous)
     return ok
 
 

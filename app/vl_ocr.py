@@ -20,7 +20,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .models.llama_server import backends, _free_port
+from .models.llama_server import _free_port, adopt, backends
 from .models.registry import by_id, models_root
 
 PROMPTS = {"ocr": "OCR:", "table": "Table:"}
@@ -72,6 +72,7 @@ class VlOcrEngine:
         self._lock = threading.RLock()
         self._boot_timeout = boot_timeout
         self.backend = ""
+        self._closed = False
 
     @property
     def alive(self) -> bool:
@@ -79,9 +80,36 @@ class VlOcrEngine:
 
     def ensure(self) -> None:
         with self._lock:
+            if self._closed:
+                raise RuntimeError("VLM server 已关闭")
             if self.alive:
                 return
-            self._boot()
+            try:
+                self._boot()
+            except Exception:
+                # 启动失败或健康检查超时：进程可能还活着（正在加载权重），
+                # 不掐掉就是一份 1.9GB 的孤儿 llama-server + 泄漏的日志句柄。
+                self._shutdown()
+                raise
+
+    def _shutdown(self) -> None:
+        proc, self._proc = self._proc, None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=5)
+            except Exception:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
+        log, self._log = self._log, None
+        if log is not None:
+            try:
+                log.close()
+            except Exception:
+                pass
 
     def _boot(self) -> None:
         d = _model_dir(self.model_id)
@@ -112,6 +140,7 @@ class VlOcrEngine:
         self._proc = subprocess.Popen(
             argv, stdout=self._log, stderr=subprocess.STDOUT,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), cwd=str(d))
+        adopt(self._proc)       # 挂进 kill-on-close 作业：本进程崩了也不留孤儿
         deadline = time.perf_counter() + self._boot_timeout
         while time.perf_counter() < deadline:
             if self._proc.poll() is not None:

@@ -14,7 +14,7 @@ import json
 import sys
 from pathlib import Path
 
-from .project import Project, human
+from .project import DEFAULT_INCLUDE, Project, human
 from .translator import build as build_translator
 
 
@@ -36,7 +36,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ex.add_argument("game")
     p_ex.add_argument("--work", default="work")
     p_ex.add_argument("--include",
-                      default="*.json,*.csv,*.tsv,*.txt,*.rxdata,*.rvdata,*.rvdata2,*.locres")
+                      default=",".join(DEFAULT_INCLUDE))
     p_ex.add_argument("--exclude", default="")
 
     p_tr = sub.add_parser("translate", help="批量翻译已抽取的文本")
